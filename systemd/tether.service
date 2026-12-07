@@ -1,0 +1,12 @@
+[Unit]
+Description=Tether offline-first timer, reminder, Pomodoro, and todo daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tether daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
