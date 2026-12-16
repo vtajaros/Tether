@@ -44,19 +44,33 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 CREATE TABLE IF NOT EXISTS timers (
-    id             TEXT PRIMARY KEY,
-    kind           TEXT NOT NULL CHECK(kind IN ('timer', 'reminder')),
-    label          TEXT NOT NULL DEFAULT '',
-    state          TEXT NOT NULL CHECK(state IN ('running', 'paused', 'fired', 'dismissed', 'cancelled')),
-    duration_ms    INTEGER NOT NULL DEFAULT 0,
-    remaining_ms   INTEGER NOT NULL DEFAULT 0,
-    target_at_ms   INTEGER,
-    fired_at_ms    INTEGER,
-    snooze_count   INTEGER NOT NULL DEFAULT 0,
-    source_task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
-    created_at_ms  INTEGER NOT NULL,
-    updated_at_ms  INTEGER NOT NULL,
-    deleted_at_ms  INTEGER
+    id                   TEXT PRIMARY KEY,
+    kind                 TEXT NOT NULL CHECK(kind IN ('timer', 'reminder')),
+    label                TEXT NOT NULL DEFAULT '',
+    state                TEXT NOT NULL CHECK(state IN ('running', 'paused', 'fired', 'dismissed', 'cancelled')),
+    duration_ms          INTEGER NOT NULL DEFAULT 0,
+    remaining_ms         INTEGER NOT NULL DEFAULT 0,
+    target_at_ms         INTEGER,
+    fired_at_ms          INTEGER,
+    snooze_count         INTEGER NOT NULL DEFAULT 0,
+    source_task_id       TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+    is_scheduled         INTEGER NOT NULL DEFAULT 0,
+    source_recurrence_id TEXT,
+    created_at_ms        INTEGER NOT NULL,
+    updated_at_ms        INTEGER NOT NULL,
+    deleted_at_ms        INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS recurrences (
+    id               TEXT PRIMARY KEY,
+    label            TEXT NOT NULL DEFAULT '',
+    rule_json        TEXT NOT NULL,
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    next_fire_at_ms  INTEGER NOT NULL,
+    last_fired_at_ms INTEGER,
+    created_at_ms    INTEGER NOT NULL,
+    updated_at_ms    INTEGER NOT NULL,
+    deleted_at_ms    INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS pomodoro_profiles (
@@ -107,6 +121,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_due
 CREATE INDEX IF NOT EXISTS idx_tasks_sync ON tasks(updated_at_ms);
 CREATE INDEX IF NOT EXISTS idx_pomo_sessions_day
     ON pomodoro_sessions(started_at_ms, phase, completed);
+CREATE INDEX IF NOT EXISTS idx_recurrences_next_fire
+    ON recurrences(next_fire_at_ms) WHERE enabled = 1 AND deleted_at_ms IS NULL;
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,9 +194,23 @@ pub struct TimerRecord {
     pub fired_at_ms: Option<i64>,
     pub snooze_count: i64,
     pub source_task_id: Option<String>,
+    pub is_scheduled: bool,
+    pub source_recurrence_id: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub deleted_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecurrenceRecord {
+    pub id: String,
+    pub label: String,
+    pub rule: crate::parser::RecurrenceRule,
+    pub enabled: bool,
+    pub next_fire_at_ms: i64,
+    pub last_fired_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 impl TimerRecord {
@@ -465,6 +495,7 @@ impl Database {
 
         let mut db = Self { conn };
         db.migrate_progressive_columns()?;
+        db.migrate_timer_scheduled_columns()?;
         db.seed_first_boot()?;
         Ok(db)
     }
@@ -497,6 +528,46 @@ impl Database {
                 self.conn
                     .execute_batch(ddl)
                     .map_err(|e| format!("failed migrating column {col}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn migrate_timer_scheduled_columns(&self) -> Result<(), String> {
+        let mut existing = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("PRAGMA table_info(timers)")
+                .map_err(|e| format!("failed to inspect timers columns: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .map_err(|e| format!("failed to read timers table_info: {e}"))?;
+            for r in rows {
+                existing.push(r.map_err(|e| format!("table_info row error: {e}"))?);
+            }
+        }
+
+        let additions = [
+            (
+                "is_scheduled",
+                "ALTER TABLE timers ADD COLUMN is_scheduled INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "source_recurrence_id",
+                "ALTER TABLE timers ADD COLUMN source_recurrence_id TEXT",
+            ),
+            (
+                "external_uid",
+                "ALTER TABLE timers ADD COLUMN external_uid TEXT",
+            ),
+        ];
+
+        for (col, ddl) in additions {
+            if !existing.iter().any(|c| c == col) {
+                self.conn
+                    .execute_batch(ddl)
+                    .map_err(|e| format!("failed migrating timers column {col}: {e}"))?;
             }
         }
         Ok(())
@@ -606,9 +677,11 @@ impl Database {
             fired_at_ms: row.get(7)?,
             snooze_count: row.get(8)?,
             source_task_id: row.get(9)?,
-            created_at_ms: row.get(10)?,
-            updated_at_ms: row.get(11)?,
-            deleted_at_ms: row.get(12)?,
+            is_scheduled: row.get::<_, i64>(10)? != 0,
+            source_recurrence_id: row.get(11)?,
+            created_at_ms: row.get(12)?,
+            updated_at_ms: row.get(13)?,
+            deleted_at_ms: row.get(14)?,
         })
     }
 
@@ -622,7 +695,8 @@ impl Database {
             .conn
             .query_row(
                 "SELECT id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
-                        fired_at_ms, snooze_count, source_task_id, created_at_ms, updated_at_ms, deleted_at_ms
+                        fired_at_ms, snooze_count, source_task_id, is_scheduled, source_recurrence_id,
+                        created_at_ms, updated_at_ms, deleted_at_ms
                  FROM timers
                  WHERE id = ?1 AND deleted_at_ms IS NULL",
                 params![trimmed],
@@ -639,7 +713,8 @@ impl Database {
             .conn
             .prepare(
                 "SELECT id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
-                        fired_at_ms, snooze_count, source_task_id, created_at_ms, updated_at_ms, deleted_at_ms
+                        fired_at_ms, snooze_count, source_task_id, is_scheduled, source_recurrence_id,
+                        created_at_ms, updated_at_ms, deleted_at_ms
                  FROM timers
                  WHERE id LIKE ?1 AND deleted_at_ms IS NULL
                  LIMIT 2",
@@ -665,7 +740,8 @@ impl Database {
             .conn
             .prepare(
                 "SELECT id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
-                        fired_at_ms, snooze_count, source_task_id, created_at_ms, updated_at_ms, deleted_at_ms
+                        fired_at_ms, snooze_count, source_task_id, is_scheduled, source_recurrence_id,
+                        created_at_ms, updated_at_ms, deleted_at_ms
                  FROM timers
                  WHERE deleted_at_ms IS NULL AND state IN ('running', 'paused', 'fired')
                  ORDER BY
@@ -713,12 +789,24 @@ impl Database {
             .map_err(|e| format!("db error querying pomodoro target: {e}"))?
             .flatten();
 
-        Ok(match (timer_min, pomo_target) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        })
+        let rec_min: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MIN(next_fire_at_ms) FROM recurrences
+                 WHERE enabled = 1 AND deleted_at_ms IS NULL",
+                [],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map_err(|e| format!("db error querying earliest recurrence target: {e}"))?;
+
+        let mut best: Option<i64> = None;
+        for cand in [timer_min, pomo_target, rec_min].into_iter().flatten() {
+            best = Some(match best {
+                Some(b) => b.min(cand),
+                None => cand,
+            });
+        }
+        Ok(best)
     }
 
     pub fn add_timer(
@@ -729,14 +817,28 @@ impl Database {
         target_at_ms: i64,
         now_ms: i64,
     ) -> Result<TimerRecord, String> {
+        self.add_timer_with_flags(kind, label, duration_ms, target_at_ms, false, None, now_ms)
+    }
+
+    pub fn add_timer_with_flags(
+        &self,
+        kind: TimerKind,
+        label: &str,
+        duration_ms: i64,
+        target_at_ms: i64,
+        is_scheduled: bool,
+        source_recurrence_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<TimerRecord, String> {
         let id = Uuid::now_v7().to_string();
         let remaining_ms = (target_at_ms - now_ms).max(0);
         self.conn
             .execute(
                 "INSERT INTO timers
                     (id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
-                     fired_at_ms, snooze_count, source_task_id, created_at_ms, updated_at_ms, deleted_at_ms)
-                 VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, NULL, 0, NULL, ?7, ?7, NULL)",
+                     fired_at_ms, snooze_count, source_task_id, is_scheduled, source_recurrence_id,
+                     created_at_ms, updated_at_ms, deleted_at_ms)
+                 VALUES (?1, ?2, ?3, 'running', ?4, ?5, ?6, NULL, 0, NULL, ?7, ?8, ?9, ?9, NULL)",
                 params![
                     id,
                     kind.as_str(),
@@ -744,6 +846,8 @@ impl Database {
                     duration_ms.max(0),
                     remaining_ms,
                     target_at_ms,
+                    if is_scheduled { 1_i64 } else { 0_i64 },
+                    source_recurrence_id,
                     now_ms
                 ],
             )
@@ -805,7 +909,8 @@ impl Database {
             let rec = tx
                 .query_row(
                     "SELECT id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
-                            fired_at_ms, snooze_count, source_task_id, created_at_ms, updated_at_ms, deleted_at_ms
+                            fired_at_ms, snooze_count, source_task_id, is_scheduled, source_recurrence_id,
+                            created_at_ms, updated_at_ms, deleted_at_ms
                      FROM timers WHERE id = ?1",
                     params![id],
                     Self::row_to_timer,
@@ -818,6 +923,323 @@ impl Database {
             .map_err(|e| format!("failed to commit fire_due_timers tx: {e}"))?;
 
         Ok(fired)
+    }
+
+    // -------------------------------------------------------------------------
+    // Recurrences
+    // -------------------------------------------------------------------------
+
+    fn row_to_recurrence(row: &rusqlite::Row<'_>) -> rusqlite::Result<RecurrenceRecord> {
+        let rule_json: String = row.get(2)?;
+        let rule: crate::parser::RecurrenceRule = serde_json::from_str(&rule_json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            )
+        })?;
+        Ok(RecurrenceRecord {
+            id: row.get(0)?,
+            label: row.get(1)?,
+            rule,
+            enabled: row.get::<_, i64>(3)? != 0,
+            next_fire_at_ms: row.get(4)?,
+            last_fired_at_ms: row.get(5)?,
+            created_at_ms: row.get(6)?,
+            updated_at_ms: row.get(7)?,
+        })
+    }
+
+    pub fn add_recurrence(
+        &self,
+        label: &str,
+        rule: &crate::parser::RecurrenceRule,
+        next_fire_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<RecurrenceRecord, String> {
+        let id = Uuid::now_v7().to_string();
+        let rule_json =
+            serde_json::to_string(rule).map_err(|e| format!("failed to serialize rule: {e}"))?;
+        self.conn
+            .execute(
+                "INSERT INTO recurrences
+                    (id, label, rule_json, enabled, next_fire_at_ms, last_fired_at_ms,
+                     created_at_ms, updated_at_ms, deleted_at_ms)
+                 VALUES (?1, ?2, ?3, 1, ?4, NULL, ?5, ?5, NULL)",
+                params![id, label, rule_json, next_fire_at_ms, now_ms],
+            )
+            .map_err(|e| format!("db error inserting recurrence: {e}"))?;
+        self.resolve_recurrence(&id)
+    }
+
+    pub fn list_recurrences(&self, include_disabled: bool) -> Result<Vec<RecurrenceRecord>, String> {
+        let sql = if include_disabled {
+            "SELECT id, label, rule_json, enabled, next_fire_at_ms, last_fired_at_ms,
+                    created_at_ms, updated_at_ms
+             FROM recurrences
+             WHERE deleted_at_ms IS NULL
+             ORDER BY enabled DESC, next_fire_at_ms ASC"
+        } else {
+            "SELECT id, label, rule_json, enabled, next_fire_at_ms, last_fired_at_ms,
+                    created_at_ms, updated_at_ms
+             FROM recurrences
+             WHERE deleted_at_ms IS NULL AND enabled = 1
+             ORDER BY next_fire_at_ms ASC"
+        };
+        let mut stmt = self
+            .conn
+            .prepare(sql)
+            .map_err(|e| format!("db error preparing list_recurrences: {e}"))?;
+        let iter = stmt
+            .query_map([], Self::row_to_recurrence)
+            .map_err(|e| format!("db error listing recurrences: {e}"))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| format!("db error decoding recurrence: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_recurrence(&self, query: &str) -> Result<RecurrenceRecord, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err("recurrence id or label is required".to_string());
+        }
+        // 1. Exact ID
+        if let Some(exact) = self
+            .conn
+            .query_row(
+                "SELECT id, label, rule_json, enabled, next_fire_at_ms, last_fired_at_ms,
+                        created_at_ms, updated_at_ms
+                 FROM recurrences
+                 WHERE id = ?1 AND deleted_at_ms IS NULL",
+                params![trimmed],
+                Self::row_to_recurrence,
+            )
+            .optional()
+            .map_err(|e| format!("db error looking up recurrence: {e}"))?
+        {
+            return Ok(exact);
+        }
+
+        // 2. ID prefix or case-insensitive label match
+        let id_pat = format!("{trimmed}%");
+        let label_pat = format!("%{}%", trimmed.to_ascii_lowercase());
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, label, rule_json, enabled, next_fire_at_ms, last_fired_at_ms,
+                        created_at_ms, updated_at_ms
+                 FROM recurrences
+                 WHERE deleted_at_ms IS NULL
+                   AND (id LIKE ?1 OR LOWER(label) LIKE ?2)
+                 ORDER BY created_at_ms DESC
+                 LIMIT 2",
+            )
+            .map_err(|e| format!("db error preparing recurrence lookup: {e}"))?;
+        let mut rows = stmt
+            .query_map(params![id_pat, label_pat], Self::row_to_recurrence)
+            .map_err(|e| format!("db error querying recurrence: {e}"))?;
+        let first = match rows.next() {
+            Some(Ok(r)) => r,
+            Some(Err(e)) => return Err(format!("db error decoding recurrence: {e}")),
+            None => return Err(format!("recurrence not found: {trimmed}")),
+        };
+        if rows.next().is_some() {
+            return Err(format!("ambiguous recurrence match: {trimmed}"));
+        }
+        Ok(first)
+    }
+
+    pub fn set_recurrence_enabled(
+        &self,
+        id_or_query: &str,
+        enabled: bool,
+        next_fire_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<RecurrenceRecord, String> {
+        let rec = self.resolve_recurrence(id_or_query)?;
+        let next_ms = next_fire_at_ms.unwrap_or(rec.next_fire_at_ms);
+        self.conn
+            .execute(
+                "UPDATE recurrences
+                 SET enabled = ?1, next_fire_at_ms = ?2, updated_at_ms = ?3
+                 WHERE id = ?4",
+                params![if enabled { 1_i64 } else { 0_i64 }, next_ms, now_ms, rec.id],
+            )
+            .map_err(|e| format!("db error updating recurrence: {e}"))?;
+        self.resolve_recurrence(&rec.id)
+    }
+
+    pub fn delete_recurrence(
+        &self,
+        id_or_query: &str,
+        now_ms: i64,
+    ) -> Result<RecurrenceRecord, String> {
+        let rec = self.resolve_recurrence(id_or_query)?;
+        self.conn
+            .execute(
+                "UPDATE recurrences SET deleted_at_ms = ?1, updated_at_ms = ?1 WHERE id = ?2",
+                params![now_ms, rec.id],
+            )
+            .map_err(|e| format!("db error deleting recurrence: {e}"))?;
+        Ok(rec)
+    }
+
+    /// Fire all due recurrences (`next_fire_at_ms <= now_ms`):
+    /// - Spawns a normal one-shot `timers` row in `'fired'` state with `is_scheduled = 1`
+    ///   and `source_recurrence_id = rec.id` (so Snooze/Dismiss work identically to other alerts).
+    /// - Advances `recurrences.next_fire_at_ms` to the next occurrence strictly after `now_ms`
+    ///   so missed occurrences while asleep only fire once on wake.
+    pub fn fire_due_recurrences(
+        &mut self,
+        now_ms: i64,
+        tz: &impl crate::parser::TimeZone,
+    ) -> Result<Vec<(TimerRecord, RecurrenceRecord, i64)>, String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("failed to start fire_due_recurrences tx: {e}"))?;
+
+        let due: Vec<RecurrenceRecord> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, label, rule_json, enabled, next_fire_at_ms, last_fired_at_ms,
+                            created_at_ms, updated_at_ms
+                     FROM recurrences
+                     WHERE enabled = 1 AND deleted_at_ms IS NULL AND next_fire_at_ms <= ?1
+                     ORDER BY next_fire_at_ms ASC",
+                )
+                .map_err(|e| format!("failed to query due recurrences: {e}"))?;
+            let iter = stmt
+                .query_map(params![now_ms], Self::row_to_recurrence)
+                .map_err(|e| format!("failed to read due recurrences: {e}"))?;
+            let mut v = Vec::new();
+            for item in iter {
+                v.push(item.map_err(|e| format!("failed to decode due recurrence: {e}"))?);
+            }
+            v
+        };
+
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results = Vec::with_capacity(due.len());
+        for mut rec in due {
+            let scheduled_at = rec.next_fire_at_ms;
+            let overdue_ms = (now_ms - scheduled_at).max(0);
+            let next_ms = rec.rule.next_occurrence_ms(now_ms, tz)?;
+
+            tx.execute(
+                "UPDATE recurrences
+                 SET next_fire_at_ms = ?1, last_fired_at_ms = ?2, updated_at_ms = ?2
+                 WHERE id = ?3",
+                params![next_ms, now_ms, rec.id],
+            )
+            .map_err(|e| format!("failed to advance recurrence {}: {e}", rec.id))?;
+
+            let timer_id = Uuid::now_v7().to_string();
+            let label = if overdue_ms > 60_000 {
+                if rec.label.is_empty() {
+                    format!("Missed: {}", rec.rule.describe())
+                } else {
+                    format!("{} (missed)", rec.label)
+                }
+            } else if rec.label.is_empty() {
+                rec.rule.describe()
+            } else {
+                rec.label.clone()
+            };
+
+            tx.execute(
+                "INSERT INTO timers
+                    (id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
+                     fired_at_ms, snooze_count, source_task_id, is_scheduled, source_recurrence_id,
+                     created_at_ms, updated_at_ms, deleted_at_ms)
+                 VALUES (?1, 'reminder', ?2, 'fired', 0, 0, ?3, ?4, 0, NULL, 1, ?5, ?4, ?4, NULL)",
+                params![timer_id, label, scheduled_at, now_ms, rec.id],
+            )
+            .map_err(|e| format!("failed to spawn fired reminder for recurrence: {e}"))?;
+
+            let timer = tx
+                .query_row(
+                    "SELECT id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
+                            fired_at_ms, snooze_count, source_task_id, is_scheduled, source_recurrence_id,
+                            created_at_ms, updated_at_ms, deleted_at_ms
+                     FROM timers WHERE id = ?1",
+                    params![timer_id],
+                    Self::row_to_timer,
+                )
+                .map_err(|e| format!("failed to reload spawned recurrence timer: {e}"))?;
+
+            rec.next_fire_at_ms = next_ms;
+            rec.last_fired_at_ms = Some(now_ms);
+            rec.updated_at_ms = now_ms;
+            results.push((timer, rec, overdue_ms));
+        }
+
+        tx.commit()
+            .map_err(|e| format!("failed to commit fire_due_recurrences tx: {e}"))?;
+
+        Ok(results)
+    }
+
+    /// Idempotently import upcoming calendar events as scheduled reminders.
+    /// Returns `(added_count, skipped_count)`.
+    pub fn sync_calendar_events(
+        &self,
+        events: &[crate::calendar::CalendarEvent],
+        lead_minutes: u32,
+        lookahead_days: u32,
+        now_ms: i64,
+    ) -> Result<(usize, usize), String> {
+        let lead_ms = (lead_minutes as i64) * 60_000;
+        let horizon_ms = now_ms + (lookahead_days as i64) * 86_400_000;
+        let mut added = 0;
+        let mut skipped = 0;
+
+        for ev in events {
+            let fire_at_ms = if ev.all_day {
+                ev.start_at_ms
+            } else {
+                ev.start_at_ms - lead_ms
+            };
+            if fire_at_ms <= now_ms || ev.start_at_ms > horizon_ms {
+                skipped += 1;
+                continue;
+            }
+            let exists: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM timers WHERE external_uid = ?1 AND deleted_at_ms IS NULL LIMIT 1",
+                    params![ev.uid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("db error checking external_uid: {e}"))?;
+
+            if exists.is_some() {
+                skipped += 1;
+                continue;
+            }
+
+            let id = Uuid::now_v7().to_string();
+            let remaining_ms = (fire_at_ms - now_ms).max(0);
+            self.conn
+                .execute(
+                    "INSERT INTO timers
+                        (id, kind, label, state, duration_ms, remaining_ms, target_at_ms,
+                         fired_at_ms, snooze_count, source_task_id, is_scheduled,
+                         source_recurrence_id, external_uid, created_at_ms, updated_at_ms, deleted_at_ms)
+                     VALUES (?1, 'reminder', ?2, 'running', ?3, ?3, ?4, NULL, 0, NULL, 1, NULL, ?5, ?6, ?6, NULL)",
+                    params![id, ev.summary, remaining_ms, fire_at_ms, ev.uid, now_ms],
+                )
+                .map_err(|e| format!("db error inserting calendar reminder: {e}"))?;
+            added += 1;
+        }
+
+        Ok((added, skipped))
     }
 
     pub fn pause_timer(&self, id_or_prefix: &str, now_ms: i64) -> Result<TimerRecord, String> {

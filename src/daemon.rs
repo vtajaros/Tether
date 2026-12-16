@@ -18,12 +18,13 @@ use crate::db::{
     PomodoroStateRecord, TaskPatch, TimerKind, TimerState,
 };
 use crate::parser::{
-    format_duration_human, parse_input, LocalDateTime, ParsedIntent, SystemLocalTz, TimeZone,
+    format_duration_human, parse_input, LocalDateTime, ManageAction, ParsedIntent, SystemLocalTz,
+    TimeZone,
 };
 use crate::paths::{now_epoch_ms, AppPaths};
 use crate::protocol::{
-    parse_client_request, ClientOp, PomodoroSnapshot, ServerMessage, SnapshotPayload,
-    TimerSnapshot, UiConfigSnapshot, PROTOCOL_VERSION,
+    parse_client_request, ClientOp, PomodoroSnapshot, RecurrenceSnapshot, ServerMessage,
+    SnapshotPayload, TimerSnapshot, UiConfigSnapshot, PROTOCOL_VERSION,
 };
 
 const MAX_READ_LINE_BYTES: usize = 64 * 1024;
@@ -186,11 +187,57 @@ impl DaemonState {
         ))
     }
 
+    fn sync_calendar(
+        &self,
+        path_override: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(usize, usize), String> {
+        let raw_paths: Vec<String> = match path_override {
+            Some(p) => vec![p.to_string()],
+            None => {
+                if self.config.calendar.paths.is_empty() {
+                    return Err(
+                        "no calendar paths configured — pass a path like '/import ~/cal.ics' or set [calendar].paths in config.toml"
+                            .to_string(),
+                    );
+                }
+                self.config.calendar.paths.clone()
+            }
+        };
+
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut all_events = Vec::new();
+        for raw in &raw_paths {
+            let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+                format!("{home}/{rest}")
+            } else {
+                raw.clone()
+            };
+            let events = crate::calendar::load_events_from_path(
+                std::path::Path::new(&expanded),
+                &SystemLocalTz,
+            )?;
+            all_events.extend(events);
+        }
+
+        self.db.sync_calendar_events(
+            &all_events,
+            self.config.calendar.lead_minutes,
+            self.config.calendar.lookahead_days,
+            now_ms,
+        )
+    }
+
     fn build_snapshot(&self, now_ms: i64) -> Result<SnapshotPayload, String> {
         let records = self.db.list_active_timers()?;
         let timers: Vec<TimerSnapshot> = records
             .iter()
             .map(|r| TimerSnapshot::from_record(r, now_ms))
+            .collect();
+        let rec_records = self.db.list_recurrences(true)?;
+        let recurrences: Vec<RecurrenceSnapshot> = rec_records
+            .iter()
+            .map(RecurrenceSnapshot::from_record)
             .collect();
         let (pomo_state, pomo_profile) = self.db.get_pomodoro_state()?;
         let pomodoro = self.build_pomo_snapshot(&pomo_state, &pomo_profile, now_ms)?;
@@ -204,6 +251,7 @@ impl DaemonState {
             server_time_ms: now_ms,
             dnd: self.dnd,
             timers,
+            recurrences,
             pomodoro,
             pomodoro_profiles,
             todo_lists,
@@ -383,7 +431,11 @@ impl DaemonState {
     /// Process all due timers/reminders AND due Pomodoro phase, dispatch alerts, broadcast frames, and re-arm timerfd.
     fn process_due_work(&mut self) -> Result<usize, String> {
         let now_ms = now_epoch_ms();
-        let fired_timers = self.db.fire_due_timers(now_ms)?;
+        let mut fired_timers = self.db.fire_due_timers(now_ms)?;
+        let fired_recs = self.db.fire_due_recurrences(now_ms, &SystemLocalTz)?;
+        for (timer_rec, _, _) in fired_recs {
+            fired_timers.push(timer_rec);
+        }
         let fired_pomo = self.db.fire_due_pomodoro(now_ms)?;
         let has_ui_clients = !self.clients.is_empty();
 
@@ -421,6 +473,15 @@ impl DaemonState {
                 rec.label.clone()
             };
 
+            let effective_cfg = if rec.is_scheduled && !self.config.sound.scheduled_chime {
+                let mut c = self.config.clone();
+                c.sound.muted = true;
+                Some(c)
+            } else {
+                None
+            };
+            let cfg_ref = effective_cfg.as_ref().unwrap_or(&self.config);
+
             let outcome = dispatch_alert(
                 &AlertEvent {
                     alert_id: alert_id.clone(),
@@ -430,7 +491,7 @@ impl DaemonState {
                     overdue_ms,
                 },
                 self.dnd,
-                &self.config,
+                cfg_ref,
                 &self.sounds_dir,
                 has_ui_clients,
             );
@@ -894,6 +955,232 @@ impl DaemonState {
                         }
                         Err(e) => ServerMessage::err(req_id, e),
                     },
+                    ParsedIntent::ScheduledReminder {
+                        duration_ms,
+                        target_at_ms,
+                        label,
+                    } => match self.db.add_timer_with_flags(
+                        TimerKind::Reminder,
+                        label,
+                        *duration_ms,
+                        *target_at_ms,
+                        true,
+                        None,
+                        now_ms,
+                    ) {
+                        Ok(rec) => {
+                            state_changed = true;
+                            check_due = true;
+                            let snap = TimerSnapshot::from_record(&rec, now_ms);
+                            ServerMessage::ok(
+                                req_id,
+                                json!({
+                                    "timer": snap,
+                                    "intent": parsed.intent,
+                                    "preview": parsed.preview,
+                                }),
+                            )
+                        }
+                        Err(e) => ServerMessage::err(req_id, e),
+                    },
+                    ParsedIntent::Task {
+                        title,
+                        list_slug,
+                        priority,
+                        due_at_ms,
+                        due_has_time,
+                    } => match self.db.add_task(
+                        NewTaskInput {
+                            list_id_or_slug: list_slug.clone(),
+                            parent_id: None,
+                            title: title.clone(),
+                            notes: String::new(),
+                            priority: *priority as i64,
+                            due_at_ms: *due_at_ms,
+                            due_has_time: *due_has_time,
+                            estimated_pomos: 0,
+                        },
+                        now_ms,
+                    ) {
+                        Ok(task) => {
+                            state_changed = true;
+                            ServerMessage::ok(
+                                req_id,
+                                json!({
+                                    "task": task,
+                                    "intent": parsed.intent,
+                                    "preview": parsed.preview,
+                                }),
+                            )
+                        }
+                        Err(e) => ServerMessage::err(req_id, e),
+                    },
+                    ParsedIntent::Recurrence {
+                        rule,
+                        next_fire_at_ms,
+                        label,
+                    } => match self.db.add_recurrence(label, rule, *next_fire_at_ms, now_ms) {
+                        Ok(rec) => {
+                            state_changed = true;
+                            check_due = true;
+                            let snap = RecurrenceSnapshot::from_record(&rec);
+                            ServerMessage::ok(
+                                req_id,
+                                json!({
+                                    "recurrence": snap,
+                                    "intent": parsed.intent,
+                                    "preview": parsed.preview,
+                                }),
+                            )
+                        }
+                        Err(e) => ServerMessage::err(req_id, e),
+                    },
+                    ParsedIntent::CalendarSync { path } => {
+                        match self.sync_calendar(path.as_deref(), now_ms) {
+                            Ok((added, skipped)) => {
+                                if added > 0 {
+                                    state_changed = true;
+                                    check_due = true;
+                                }
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "added": added,
+                                        "skipped": skipped,
+                                        "intent": parsed.intent,
+                                        "preview": format!("Imported {added} event(s) ({skipped} skipped)"),
+                                    }),
+                                )
+                            }
+                            Err(e) => ServerMessage::err(req_id, e),
+                        }
+                    }
+                    ParsedIntent::ManageReminders { action, query } => match action {
+                        ManageAction::List => {
+                            let recs = self.db.list_recurrences(true).unwrap_or_default();
+                            let timers = self.db.list_active_timers().unwrap_or_default();
+                            let q_lower = query.as_deref().map(|s| s.to_ascii_lowercase());
+                            let filtered_recs: Vec<RecurrenceSnapshot> = recs
+                                .iter()
+                                .filter(|r| {
+                                    q_lower
+                                        .as_ref()
+                                        .map(|q| r.label.to_ascii_lowercase().contains(q))
+                                        .unwrap_or(true)
+                                })
+                                .map(RecurrenceSnapshot::from_record)
+                                .collect();
+                            let filtered_timers: Vec<TimerSnapshot> = timers
+                                .iter()
+                                .filter(|t| {
+                                    q_lower
+                                        .as_ref()
+                                        .map(|q| t.label.to_ascii_lowercase().contains(q))
+                                        .unwrap_or(true)
+                                })
+                                .map(|t| TimerSnapshot::from_record(t, now_ms))
+                                .collect();
+                            ServerMessage::ok(
+                                req_id,
+                                json!({
+                                    "recurrences": filtered_recs,
+                                    "timers": filtered_timers,
+                                    "intent": parsed.intent,
+                                    "preview": parsed.preview,
+                                }),
+                            )
+                        }
+                        ManageAction::Remove => {
+                            let q = query.as_deref().unwrap_or("");
+                            if let Ok(rec) = self.db.delete_recurrence(q, now_ms) {
+                                state_changed = true;
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "deleted_recurrence": RecurrenceSnapshot::from_record(&rec),
+                                        "intent": parsed.intent,
+                                        "preview": format!("Removed recurrence '{}'", rec.label),
+                                    }),
+                                )
+                            } else if let Ok(timer_id) = self.db.delete_timer(q, now_ms) {
+                                self.pending_alerts.retain(|a| a.timer_id != timer_id);
+                                state_changed = true;
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "deleted_timer_id": timer_id,
+                                        "intent": parsed.intent,
+                                        "preview": format!("Removed timer '{q}'"),
+                                    }),
+                                )
+                            } else {
+                                ServerMessage::err(req_id, format!("no reminder or recurrence matching '{q}'"))
+                            }
+                        }
+                        ManageAction::Pause => {
+                            let q = query.as_deref().unwrap_or("");
+                            if let Ok(rec) = self.db.set_recurrence_enabled(q, false, None, now_ms) {
+                                state_changed = true;
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "recurrence": RecurrenceSnapshot::from_record(&rec),
+                                        "intent": parsed.intent,
+                                        "preview": format!("Paused '{}'", rec.label),
+                                    }),
+                                )
+                            } else if let Ok(timer) = self.db.pause_timer(q, now_ms) {
+                                state_changed = true;
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "timer": TimerSnapshot::from_record(&timer, now_ms),
+                                        "intent": parsed.intent,
+                                        "preview": format!("Paused '{}'", timer.label),
+                                    }),
+                                )
+                            } else {
+                                ServerMessage::err(req_id, format!("no reminder or recurrence matching '{q}'"))
+                            }
+                        }
+                        ManageAction::Resume => {
+                            let q = query.as_deref().unwrap_or("");
+                            if let Ok(existing) = self.db.resolve_recurrence(q) {
+                                let next_ms = existing
+                                    .rule
+                                    .next_occurrence_ms(now_ms, &SystemLocalTz)
+                                    .ok();
+                                match self.db.set_recurrence_enabled(&existing.id, true, next_ms, now_ms) {
+                                    Ok(rec) => {
+                                        state_changed = true;
+                                        check_due = true;
+                                        ServerMessage::ok(
+                                            req_id,
+                                            json!({
+                                                "recurrence": RecurrenceSnapshot::from_record(&rec),
+                                                "intent": parsed.intent,
+                                                "preview": format!("Resumed '{}'", rec.label),
+                                            }),
+                                        )
+                                    }
+                                    Err(e) => ServerMessage::err(req_id, e),
+                                }
+                            } else if let Ok(timer) = self.db.resume_timer(q, now_ms) {
+                                state_changed = true;
+                                check_due = true;
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "timer": TimerSnapshot::from_record(&timer, now_ms),
+                                        "intent": parsed.intent,
+                                        "preview": format!("Resumed '{}'", timer.label),
+                                    }),
+                                )
+                            } else {
+                                ServerMessage::err(req_id, format!("no reminder or recurrence matching '{q}'"))
+                            }
+                        }
+                    },
                 },
                 Err(e) => ServerMessage::err(req_id, e),
             },
@@ -1330,6 +1617,69 @@ impl DaemonState {
                     }),
                 )
             }
+            ClientOp::RecurrenceList => match self.db.list_recurrences(true) {
+                Ok(recs) => {
+                    let snaps: Vec<RecurrenceSnapshot> =
+                        recs.iter().map(RecurrenceSnapshot::from_record).collect();
+                    ServerMessage::ok(req_id, json!({ "recurrences": snaps }))
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::RecurrencePause { id } => {
+                match self.db.set_recurrence_enabled(&id, false, None, now_ms) {
+                    Ok(rec) => {
+                        state_changed = true;
+                        ServerMessage::ok(
+                            req_id,
+                            json!({ "recurrence": RecurrenceSnapshot::from_record(&rec) }),
+                        )
+                    }
+                    Err(e) => ServerMessage::err(req_id, e),
+                }
+            }
+            ClientOp::RecurrenceResume { id } => match self.db.resolve_recurrence(&id) {
+                Ok(existing) => {
+                    let next_ms = existing
+                        .rule
+                        .next_occurrence_ms(now_ms, &SystemLocalTz)
+                        .ok();
+                    match self
+                        .db
+                        .set_recurrence_enabled(&existing.id, true, next_ms, now_ms)
+                    {
+                        Ok(rec) => {
+                            state_changed = true;
+                            check_due = true;
+                            ServerMessage::ok(
+                                req_id,
+                                json!({ "recurrence": RecurrenceSnapshot::from_record(&rec) }),
+                            )
+                        }
+                        Err(e) => ServerMessage::err(req_id, e),
+                    }
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::RecurrenceDelete { id } => match self.db.delete_recurrence(&id, now_ms) {
+                Ok(rec) => {
+                    state_changed = true;
+                    ServerMessage::ok(
+                        req_id,
+                        json!({ "recurrence": RecurrenceSnapshot::from_record(&rec) }),
+                    )
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::CalendarSync { path } => match self.sync_calendar(path.as_deref(), now_ms) {
+                Ok((added, skipped)) => {
+                    if added > 0 {
+                        state_changed = true;
+                        check_due = true;
+                    }
+                    ServerMessage::ok(req_id, json!({ "added": added, "skipped": skipped }))
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
         };
 
         let resp_line = response.to_ndjson_line();

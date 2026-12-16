@@ -98,29 +98,64 @@ pub struct FixedOffsetTz {
     pub offset_secs: i64,
 }
 
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+pub(crate) fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as i32, m as u32, d as u32)
+}
+
+/// Returns ISO weekday 0 = Monday .. 6 = Sunday.
+pub(crate) fn weekday_of(year: i32, month: u32, day: u32) -> u8 {
+    // 1970-01-01 (days = 0) was Thursday (3 in 0=Mon..6=Sun)
+    let days = days_from_civil(year as i64, month as i64, day as i64);
+    (days + 3).rem_euclid(7) as u8
+}
+
+pub(crate) fn add_days_civil(year: i32, month: u32, day: u32, delta_days: i64) -> (i32, u32, u32) {
+    let days = days_from_civil(year as i64, month as i64, day as i64) + delta_days;
+    civil_from_days(days)
+}
+
+pub(crate) fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
 impl FixedOffsetTz {
     fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = if y >= 0 { y } else { y - 399 } / 400;
-        let yoe = y - era * 400;
-        let mp = if m > 2 { m - 3 } else { m + 9 };
-        let doy = (153 * mp + 2) / 5 + d - 1;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        era * 146097 + doe - 719468
+        days_from_civil(y, m, d)
     }
 
     fn civil_from_days(z: i64) -> (i32, u32, u32) {
-        let z = z + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let doe = z - era * 146097;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = if m <= 2 { y + 1 } else { y };
-        (y as i32, m as u32, d as u32)
+        civil_from_days(z)
     }
 }
 
@@ -172,6 +207,163 @@ impl TimeZone for FixedOffsetTz {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rule_kind", rename_all = "snake_case")]
+pub enum RecurrenceRule {
+    Daily {
+        hour: u32,
+        minute: u32,
+    },
+    Weekly {
+        /// 0 = Monday .. 6 = Sunday
+        weekdays: Vec<u8>,
+        hour: u32,
+        minute: u32,
+    },
+    Monthly {
+        /// 1..=31 (clamped to last day of month)
+        day: u32,
+        hour: u32,
+        minute: u32,
+    },
+    Interval {
+        interval_ms: i64,
+    },
+}
+
+impl RecurrenceRule {
+    /// Compute the next fire timestamp strictly greater than `after_ms`.
+    pub fn next_occurrence_ms(&self, after_ms: i64, tz: &impl TimeZone) -> Result<i64, String> {
+        match self {
+            RecurrenceRule::Daily { hour, minute } => {
+                let dt = tz.from_epoch_ms(after_ms);
+                let cand = LocalDateTime {
+                    year: dt.year,
+                    month: dt.month,
+                    day: dt.day,
+                    hour: *hour,
+                    minute: *minute,
+                    second: 0,
+                };
+                let today_ms = tz.to_epoch_ms(cand)?;
+                if today_ms > after_ms {
+                    Ok(today_ms)
+                } else {
+                    let (_, next_ms) = tz.next_day_at(dt, *hour, *minute, 0)?;
+                    Ok(next_ms)
+                }
+            }
+            RecurrenceRule::Weekly {
+                weekdays,
+                hour,
+                minute,
+            } => {
+                if weekdays.is_empty() {
+                    return Err("weekly recurrence requires at least one weekday".to_string());
+                }
+                let dt = tz.from_epoch_ms(after_ms);
+                for offset in 0..=7_i64 {
+                    let (y, m, d) = add_days_civil(dt.year, dt.month, dt.day, offset);
+                    let wd = weekday_of(y, m, d);
+                    if weekdays.contains(&wd) {
+                        let cand = LocalDateTime {
+                            year: y,
+                            month: m,
+                            day: d,
+                            hour: *hour,
+                            minute: *minute,
+                            second: 0,
+                        };
+                        let ms = tz.to_epoch_ms(cand)?;
+                        if ms > after_ms {
+                            return Ok(ms);
+                        }
+                    }
+                }
+                Err("failed to compute next weekly occurrence".to_string())
+            }
+            RecurrenceRule::Monthly { day, hour, minute } => {
+                let dt = tz.from_epoch_ms(after_ms);
+                let mut y = dt.year;
+                let mut m = dt.month;
+                for _ in 0..=24 {
+                    let max_d = days_in_month(y, m);
+                    let actual_d = (*day).min(max_d).max(1);
+                    let cand = LocalDateTime {
+                        year: y,
+                        month: m,
+                        day: actual_d,
+                        hour: *hour,
+                        minute: *minute,
+                        second: 0,
+                    };
+                    let ms = tz.to_epoch_ms(cand)?;
+                    if ms > after_ms {
+                        return Ok(ms);
+                    }
+                    if m == 12 {
+                        y += 1;
+                        m = 1;
+                    } else {
+                        m += 1;
+                    }
+                }
+                Err("failed to compute next monthly occurrence".to_string())
+            }
+            RecurrenceRule::Interval { interval_ms } => {
+                if *interval_ms <= 0 {
+                    return Err("interval must be greater than zero".to_string());
+                }
+                after_ms
+                    .checked_add(*interval_ms)
+                    .ok_or_else(|| "interval overflow".to_string())
+            }
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            RecurrenceRule::Daily { hour, minute } => format!("Daily at {hour:02}:{minute:02}"),
+            RecurrenceRule::Weekly {
+                weekdays,
+                hour,
+                minute,
+            } => {
+                let names: Vec<&str> = weekdays.iter().map(|d| weekday_short(*d)).collect();
+                format!("Weekly {} at {hour:02}:{minute:02}", names.join(","))
+            }
+            RecurrenceRule::Monthly { day, hour, minute } => {
+                format!("Monthly day {day} at {hour:02}:{minute:02}")
+            }
+            RecurrenceRule::Interval { interval_ms } => {
+                format!("Every {}", format_duration_human(*interval_ms))
+            }
+        }
+    }
+}
+
+fn weekday_short(wd: u8) -> &'static str {
+    match wd {
+        0 => "Mon",
+        1 => "Tue",
+        2 => "Wed",
+        3 => "Thu",
+        4 => "Fri",
+        5 => "Sat",
+        6 => "Sun",
+        _ => "?",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManageAction {
+    List,
+    Remove,
+    Pause,
+    Resume,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ParsedIntent {
     Timer {
@@ -184,10 +376,34 @@ pub enum ParsedIntent {
         target_at_ms: i64,
         label: String,
     },
+    ScheduledReminder {
+        duration_ms: i64,
+        target_at_ms: i64,
+        label: String,
+    },
     Pomodoro {
         focus_min: u32,
         break_min: u32,
         label: String,
+    },
+    Task {
+        title: String,
+        list_slug: Option<String>,
+        priority: u8,
+        due_at_ms: Option<i64>,
+        due_has_time: bool,
+    },
+    Recurrence {
+        rule: RecurrenceRule,
+        next_fire_at_ms: i64,
+        label: String,
+    },
+    ManageReminders {
+        action: ManageAction,
+        query: Option<String>,
+    },
+    CalendarSync {
+        path: Option<String>,
     },
 }
 
@@ -219,7 +435,32 @@ pub fn parse_input_with_tz(
     }
 
     let first_lower = tokens[0].to_ascii_lowercase();
+    if let Some(time_part) = tokens[0].strip_prefix('@') {
+        return parse_at_24h_shorthand(time_part, &tokens[1..], now_ms, tz);
+    }
     match first_lower.as_str() {
+        "/task" => parse_slash_task(trimmed, now_ms, tz),
+        "/on" => parse_slash_on(&tokens[1..], now_ms, tz),
+        "/daily" => parse_slash_daily(&tokens[1..], now_ms, tz),
+        "/weekly" => parse_slash_weekly(&tokens[1..], now_ms, tz),
+        "/monthly" => parse_slash_monthly(&tokens[1..], now_ms, tz),
+        "/every" => parse_slash_every(&tokens[1..], now_ms, tz),
+        "/list" => parse_slash_manage(ManageAction::List, &tokens[1..]),
+        "/rm" | "/remove" | "/del" => parse_slash_manage(ManageAction::Remove, &tokens[1..]),
+        "/pause" => parse_slash_manage(ManageAction::Pause, &tokens[1..]),
+        "/resume" => parse_slash_manage(ManageAction::Resume, &tokens[1..]),
+        "/import" => {
+            let p = tokens[1..].join(" ").trim().to_string();
+            let path = if p.is_empty() { None } else { Some(p) };
+            let preview = match &path {
+                Some(s) => format!("Import calendar from {s}"),
+                None => "Sync configured calendars".to_string(),
+            };
+            Ok(ParseResult {
+                intent: ParsedIntent::CalendarSync { path },
+                preview,
+            })
+        }
         "remindme" | "remind" => {
             let mut idx = 1;
             if first_lower == "remind"
@@ -264,7 +505,7 @@ pub fn parse_input_with_tz(
                 parse_timer(&tokens, now_ms, tz)
             } else {
                 Err(format!(
-                    "unrecognized command '{}'; expected duration (5s, 5m, 1m5s), remindme, in, at, tomorrow, timer, or pomo",
+                    "unrecognized command '{}'; expected duration (5s, 5m), @HH:MM, /task, /on, /daily, /weekly, /monthly, /every, /list, /rm, /pause, remindme, in, at, tomorrow, timer, or pomo",
                     tokens[0]
                 ))
             }
@@ -418,6 +659,591 @@ fn parse_tomorrow_reminder(
             duration_ms,
             target_at_ms,
             label,
+        },
+        preview,
+    })
+}
+
+fn parse_24h_time(token: &str) -> Result<(u32, u32), String> {
+    let lower = token.to_ascii_lowercase();
+    if lower.ends_with("am") || lower.ends_with("pm") {
+        return Err(format!(
+            "invalid 24-hour time '@{token}' — use 24H format like @15:30"
+        ));
+    }
+    let (h_str, m_str) = token.split_once(':').ok_or_else(|| {
+        format!("invalid 24-hour time '@{token}' — expected @HH:MM like @11:30")
+    })?;
+    if h_str.is_empty() || m_str.len() != 2 || !h_str.bytes().all(|b| b.is_ascii_digit()) || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid 24-hour time '@{token}' — expected @HH:MM like @11:30"
+        ));
+    }
+    let hour: u32 = h_str
+        .parse()
+        .map_err(|_| format!("invalid hour in '@{token}'"))?;
+    let minute: u32 = m_str
+        .parse()
+        .map_err(|_| format!("invalid minute in '@{token}'"))?;
+    if hour > 23 || minute > 59 {
+        return Err(format!(
+            "invalid 24-hour time '@{token}' — hour must be 00..23 and minute 00..59"
+        ));
+    }
+    Ok((hour, minute))
+}
+
+fn parse_at_24h_shorthand(
+    time_part: &str,
+    rest: &[&str],
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    if time_part.is_empty() {
+        return Err("missing time after '@' (expected e.g. @11:30)".to_string());
+    }
+    // Reject trailing am/pm token like `@3:30 pm`
+    if let Some(first_rest) = rest.first() {
+        if first_rest.eq_ignore_ascii_case("am") || first_rest.eq_ignore_ascii_case("pm") {
+            return Err(format!(
+                "invalid 24-hour time '@{time_part} {first_rest}' — use 24H format like @15:30"
+            ));
+        }
+    }
+    let (hour, minute) = parse_24h_time(time_part)?;
+    let label = clean_label(rest);
+
+    let now_dt = tz.from_epoch_ms(now_ms);
+    let candidate_today = LocalDateTime {
+        year: now_dt.year,
+        month: now_dt.month,
+        day: now_dt.day,
+        hour,
+        minute,
+        second: 0,
+    };
+    let today_ms = tz.to_epoch_ms(candidate_today)?;
+
+    let (target_at_ms, rolled_tomorrow) = if today_ms <= now_ms {
+        let (_, tomorrow_ms) = tz.next_day_at(now_dt, hour, minute, 0)?;
+        (tomorrow_ms, true)
+    } else {
+        (today_ms, false)
+    };
+
+    let duration_ms = (target_at_ms - now_ms).max(0);
+    let hhmm = format!("{hour:02}:{minute:02}");
+    let when = if rolled_tomorrow {
+        format!("tomorrow at {hhmm}")
+    } else {
+        format!("at {hhmm}")
+    };
+    let preview = if label.is_empty() {
+        format!("Reminder {when}")
+    } else {
+        format!("Reminder {when} — {label}")
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::Reminder {
+            duration_ms,
+            target_at_ms,
+            label,
+        },
+        preview,
+    })
+}
+
+fn parse_weekday_name(s: &str) -> Option<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "mon" | "monday" => Some(0),
+        "tue" | "tues" | "tuesday" => Some(1),
+        "wed" | "wednesday" => Some(2),
+        "thu" | "thur" | "thurs" | "thursday" => Some(3),
+        "fri" | "friday" => Some(4),
+        "sat" | "saturday" => Some(5),
+        "sun" | "sunday" => Some(6),
+        _ => None,
+    }
+}
+
+/// Parse a date token relative to `now_dt`:
+/// `today`, `tomorrow`/`tmr`, weekday (`mon`..`sun`), `MM-DD`, or `YYYY-MM-DD`.
+fn parse_date_token(token: &str, now_dt: LocalDateTime) -> Result<(i32, u32, u32), String> {
+    let lower = token.to_ascii_lowercase();
+    if lower == "today" {
+        return Ok((now_dt.year, now_dt.month, now_dt.day));
+    }
+    if lower == "tomorrow" || lower == "tmr" {
+        return Ok(add_days_civil(now_dt.year, now_dt.month, now_dt.day, 1));
+    }
+    if let Some(target_wd) = parse_weekday_name(&lower) {
+        let today_wd = weekday_of(now_dt.year, now_dt.month, now_dt.day);
+        let mut delta = ((target_wd as i64) - (today_wd as i64)).rem_euclid(7);
+        if delta == 0 {
+            delta = 7;
+        }
+        return Ok(add_days_civil(now_dt.year, now_dt.month, now_dt.day, delta));
+    }
+
+    let parts: Vec<&str> = token.split('-').collect();
+    if parts.len() == 2 {
+        let m: u32 = parts[0]
+            .parse()
+            .map_err(|_| format!("invalid month in date '{token}'"))?;
+        let d: u32 = parts[1]
+            .parse()
+            .map_err(|_| format!("invalid day in date '{token}'"))?;
+        if !(1..=12).contains(&m) || d == 0 || d > days_in_month(now_dt.year, m) {
+            return Err(format!("invalid date '{token}' (expected MM-DD)"));
+        }
+        let mut y = now_dt.year;
+        let cand_days = days_from_civil(y as i64, m as i64, d as i64);
+        let today_days = days_from_civil(now_dt.year as i64, now_dt.month as i64, now_dt.day as i64);
+        if cand_days < today_days {
+            y += 1;
+        }
+        return Ok((y, m, d));
+    }
+    if parts.len() == 3 {
+        let y: i32 = parts[0]
+            .parse()
+            .map_err(|_| format!("invalid year in date '{token}'"))?;
+        let m: u32 = parts[1]
+            .parse()
+            .map_err(|_| format!("invalid month in date '{token}'"))?;
+        let d: u32 = parts[2]
+            .parse()
+            .map_err(|_| format!("invalid day in date '{token}'"))?;
+        if !(1970..=2999).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) {
+            return Err(format!("invalid date '{token}' (expected YYYY-MM-DD)"));
+        }
+        return Ok((y, m, d));
+    }
+
+    Err(format!(
+        "invalid date '{token}' (expected today, tomorrow, mon..sun, MM-DD, or YYYY-MM-DD)"
+    ))
+}
+
+fn parse_slash_on(
+    tokens: &[&str],
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    if tokens.len() < 2 {
+        return Err("usage: /on <date> <HH:MM> [label] (e.g. /on fri 14:00 dentist)".to_string());
+    }
+    let now_dt = tz.from_epoch_ms(now_ms);
+    let (y, m, d) = parse_date_token(tokens[0], now_dt)?;
+    let ((hour, minute), consumed) = consume_clock_time(&tokens[1..])?;
+    let label = clean_label(&tokens[1 + consumed..]);
+
+    let target_dt = LocalDateTime {
+        year: y,
+        month: m,
+        day: d,
+        hour,
+        minute,
+        second: 0,
+    };
+    let target_at_ms = tz.to_epoch_ms(target_dt)?;
+    if target_at_ms <= now_ms {
+        return Err(format!(
+            "scheduled time {y:04}-{m:02}-{d:02} {hour:02}:{minute:02} is in the past"
+        ));
+    }
+    let duration_ms = target_at_ms - now_ms;
+    let preview = if label.is_empty() {
+        format!("Scheduled {y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+    } else {
+        format!("Scheduled {y:04}-{m:02}-{d:02} {hour:02}:{minute:02} — {label}")
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::ScheduledReminder {
+            duration_ms,
+            target_at_ms,
+            label,
+        },
+        preview,
+    })
+}
+
+fn parse_slash_daily(
+    tokens: &[&str],
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    if tokens.is_empty() {
+        return Err("usage: /daily <HH:MM> [label] (e.g. /daily 21:00 bedtime)".to_string());
+    }
+    let ((hour, minute), consumed) = consume_clock_time(tokens)?;
+    let label = clean_label(&tokens[consumed..]);
+    let rule = RecurrenceRule::Daily { hour, minute };
+    let next_fire_at_ms = rule.next_occurrence_ms(now_ms, tz)?;
+    let desc = rule.describe();
+    let preview = if label.is_empty() {
+        desc
+    } else {
+        format!("{desc} — {label}")
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::Recurrence {
+            rule,
+            next_fire_at_ms,
+            label,
+        },
+        preview,
+    })
+}
+
+fn parse_weekdays_spec(spec: &str) -> Result<Vec<u8>, String> {
+    let lower = spec.to_ascii_lowercase();
+    if lower == "weekdays" {
+        return Ok(vec![0, 1, 2, 3, 4]);
+    }
+    if lower == "weekends" {
+        return Ok(vec![5, 6]);
+    }
+    let mut days = Vec::new();
+    for part in lower.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let wd = parse_weekday_name(p).ok_or_else(|| {
+            format!("invalid weekday '{p}' (expected mon..sun, weekdays, or weekends)")
+        })?;
+        if !days.contains(&wd) {
+            days.push(wd);
+        }
+    }
+    if days.is_empty() {
+        return Err("missing weekdays (e.g. mon,wed,fri)".to_string());
+    }
+    days.sort_unstable();
+    Ok(days)
+}
+
+fn parse_slash_weekly(
+    tokens: &[&str],
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    if tokens.len() < 2 {
+        return Err(
+            "usage: /weekly <days> <HH:MM> [label] (e.g. /weekly mon,wed 18:00 gym)".to_string(),
+        );
+    }
+    let weekdays = parse_weekdays_spec(tokens[0])?;
+    let ((hour, minute), consumed) = consume_clock_time(&tokens[1..])?;
+    let label = clean_label(&tokens[1 + consumed..]);
+    let rule = RecurrenceRule::Weekly {
+        weekdays,
+        hour,
+        minute,
+    };
+    let next_fire_at_ms = rule.next_occurrence_ms(now_ms, tz)?;
+    let desc = rule.describe();
+    let preview = if label.is_empty() {
+        desc
+    } else {
+        format!("{desc} — {label}")
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::Recurrence {
+            rule,
+            next_fire_at_ms,
+            label,
+        },
+        preview,
+    })
+}
+
+fn parse_month_day(token: &str) -> Result<u32, String> {
+    let lower = token.to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix("st")
+        .or_else(|| lower.strip_suffix("nd"))
+        .or_else(|| lower.strip_suffix("rd"))
+        .or_else(|| lower.strip_suffix("th"))
+        .unwrap_or(&lower);
+    let day: u32 = stripped
+        .parse()
+        .map_err(|_| format!("invalid day of month '{token}' (expected 1..31)"))?;
+    if !(1..=31).contains(&day) {
+        return Err(format!("day of month {day} out of range (expected 1..31)"));
+    }
+    Ok(day)
+}
+
+fn parse_slash_monthly(
+    tokens: &[&str],
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    if tokens.len() < 2 {
+        return Err(
+            "usage: /monthly <day> <HH:MM> [label] (e.g. /monthly 1 09:00 rent)".to_string(),
+        );
+    }
+    let day = parse_month_day(tokens[0])?;
+    let ((hour, minute), consumed) = consume_clock_time(&tokens[1..])?;
+    let label = clean_label(&tokens[1 + consumed..]);
+    let rule = RecurrenceRule::Monthly { day, hour, minute };
+    let next_fire_at_ms = rule.next_occurrence_ms(now_ms, tz)?;
+    let desc = rule.describe();
+    let preview = if label.is_empty() {
+        desc
+    } else {
+        format!("{desc} — {label}")
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::Recurrence {
+            rule,
+            next_fire_at_ms,
+            label,
+        },
+        preview,
+    })
+}
+
+fn parse_slash_every(
+    tokens: &[&str],
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    if tokens.is_empty() {
+        return Err("usage: /every <duration> [label] (e.g. /every 45m stretch)".to_string());
+    }
+    let (interval_ms, consumed) = consume_duration(tokens)?;
+    let label = clean_label(&tokens[consumed..]);
+    let rule = RecurrenceRule::Interval { interval_ms };
+    let next_fire_at_ms = rule.next_occurrence_ms(now_ms, tz)?;
+    let desc = rule.describe();
+    let preview = if label.is_empty() {
+        desc
+    } else {
+        format!("{desc} — {label}")
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::Recurrence {
+            rule,
+            next_fire_at_ms,
+            label,
+        },
+        preview,
+    })
+}
+
+fn parse_slash_manage(action: ManageAction, rest: &[&str]) -> Result<ParseResult, String> {
+    let query_str = rest.join(" ").trim().to_string();
+    let query = if query_str.is_empty() {
+        None
+    } else {
+        Some(query_str)
+    };
+    if !matches!(action, ManageAction::List) && query.is_none() {
+        let cmd = match action {
+            ManageAction::Remove => "/rm <name or id>",
+            ManageAction::Pause => "/pause <name or id>",
+            ManageAction::Resume => "/resume <name or id>",
+            ManageAction::List => "/list",
+        };
+        return Err(format!("usage: {cmd}"));
+    }
+    let preview = match (action, &query) {
+        (ManageAction::List, None) => "List reminders & recurrences".to_string(),
+        (ManageAction::List, Some(q)) => format!("List reminders matching '{q}'"),
+        (ManageAction::Remove, Some(q)) => format!("Remove '{q}'"),
+        (ManageAction::Pause, Some(q)) => format!("Pause '{q}'"),
+        (ManageAction::Resume, Some(q)) => format!("Resume '{q}'"),
+        _ => unreachable!(),
+    };
+    Ok(ParseResult {
+        intent: ParsedIntent::ManageReminders { action, query },
+        preview,
+    })
+}
+
+fn parse_slash_task(
+    full_input: &str,
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    // Strip leading `/task`
+    let after = full_input
+        .get(5..)
+        .unwrap_or("")
+        .trim();
+    if after.is_empty() {
+        return Err("usage: /task <title> [!1-3] [#list] [due <date> | @HH:MM]".to_string());
+    }
+
+    // Tokenize while preserving a quoted title segment if present
+    let mut tokens: Vec<String> = Vec::new();
+    let mut chars = after.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '"' {
+            chars.next();
+            let mut quoted = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '"' {
+                    break;
+                }
+                quoted.push(ch);
+            }
+            if !quoted.is_empty() {
+                tokens.push(quoted);
+            }
+        } else {
+            let mut tok = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                tok.push(ch);
+                chars.next();
+            }
+            tokens.push(tok);
+        }
+    }
+
+    let now_dt = tz.from_epoch_ms(now_ms);
+    let mut title_parts: Vec<String> = Vec::new();
+    let mut list_slug: Option<String> = None;
+    let mut priority: u8 = 0;
+    let mut due_at_ms: Option<i64> = None;
+    let mut due_has_time = false;
+    let mut due_label: Option<String> = None;
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok == "!1" || tok == "!2" || tok == "!3" {
+            priority = tok[1..].parse().unwrap_or(0);
+            i += 1;
+            continue;
+        }
+        if let Some(list) = tok.strip_prefix('#') {
+            if !list.is_empty() {
+                list_slug = Some(list.to_ascii_lowercase());
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(time_part) = tok.strip_prefix('@') {
+            let (hour, minute) = parse_24h_time(time_part)?;
+            let cand = LocalDateTime {
+                year: now_dt.year,
+                month: now_dt.month,
+                day: now_dt.day,
+                hour,
+                minute,
+                second: 0,
+            };
+            let today_ms = tz.to_epoch_ms(cand)?;
+            let (ms, rolled) = if today_ms <= now_ms {
+                let (_, tmr_ms) = tz.next_day_at(now_dt, hour, minute, 0)?;
+                (tmr_ms, true)
+            } else {
+                (today_ms, false)
+            };
+            due_at_ms = Some(ms);
+            due_has_time = true;
+            due_label = Some(if rolled {
+                format!("tomorrow {hour:02}:{minute:02}")
+            } else {
+                format!("{hour:02}:{minute:02}")
+            });
+            i += 1;
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("due") && i + 1 < tokens.len() {
+            let date_tok = &tokens[i + 1];
+            let (y, m, d) = parse_date_token(date_tok, now_dt)?;
+            i += 2;
+            // Optional time right after date
+            let mut hour = 23_u32;
+            let mut minute = 59_u32;
+            let mut has_time = false;
+            if i < tokens.len() {
+                let next_tok = &tokens[i];
+                if let Some(tp) = next_tok.strip_prefix('@') {
+                    if let Ok((h, min)) = parse_24h_time(tp) {
+                        hour = h;
+                        minute = min;
+                        has_time = true;
+                        i += 1;
+                    }
+                } else if next_tok.contains(':') {
+                    let slice = [next_tok.as_str()];
+                    if let Ok(((h, min), _)) = consume_clock_time(&slice) {
+                        hour = h;
+                        minute = min;
+                        has_time = true;
+                        i += 1;
+                    }
+                }
+            }
+            let target = LocalDateTime {
+                year: y,
+                month: m,
+                day: d,
+                hour,
+                minute,
+                second: 0,
+            };
+            due_at_ms = Some(tz.to_epoch_ms(target)?);
+            due_has_time = has_time;
+            due_label = Some(if has_time {
+                format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+            } else {
+                format!("{y:04}-{m:02}-{d:02}")
+            });
+            continue;
+        }
+        title_parts.push(tok.clone());
+        i += 1;
+    }
+
+    let title = title_parts.join(" ").trim().to_string();
+    if title.is_empty() {
+        return Err("missing task title after '/task'".to_string());
+    }
+
+    let mut meta: Vec<String> = Vec::new();
+    if priority > 0 {
+        meta.push(format!("!{priority}"));
+    }
+    if let Some(ref slug) = list_slug {
+        meta.push(format!("#{slug}"));
+    }
+    if let Some(ref dl) = due_label {
+        meta.push(format!("due {dl}"));
+    }
+    let preview = if meta.is_empty() {
+        format!("Task: {title}")
+    } else {
+        format!("Task: {title} [{}]", meta.join(" · "))
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::Task {
+            title,
+            list_slug,
+            priority,
+            due_at_ms,
+            due_has_time,
         },
         preview,
     })
@@ -1156,5 +1982,184 @@ mod tests {
             }
             _ => panic!("expected timer intent"),
         }
+    }
+
+    #[test]
+    fn parse_at_24h_shorthand_and_reject_12h() {
+        let tz = FixedOffsetTz { offset_secs: 0 };
+        // 2026-12-16 10:00:00 UTC
+        let now = tz
+            .to_epoch_ms(LocalDateTime {
+                year: 2026,
+                month: 12,
+                day: 16,
+                hour: 10,
+                minute: 0,
+                second: 0,
+            })
+            .unwrap();
+
+        // Same day
+        let r1 = parse_input_with_tz("@11:30 standup", now, &tz).unwrap();
+        match r1.intent {
+            ParsedIntent::Reminder {
+                duration_ms,
+                label,
+                ..
+            } => {
+                assert_eq!(duration_ms, 90 * 60 * 1000);
+                assert_eq!(label, "standup");
+            }
+            other => panic!("expected reminder, got {other:?}"),
+        }
+        assert!(r1.preview.contains("at 11:30"));
+
+        // Past time rolls to tomorrow
+        let r2 = parse_input_with_tz("@09:05", now, &tz).unwrap();
+        assert!(r2.preview.contains("tomorrow at 09:05"));
+
+        // Rejects 12H format
+        assert!(parse_input_with_tz("@3pm", now, &tz).is_err());
+        assert!(parse_input_with_tz("@11:30pm", now, &tz).is_err());
+        assert!(parse_input_with_tz("@3:30 pm", now, &tz).is_err());
+        assert!(parse_input_with_tz("@24:00", now, &tz).is_err());
+    }
+
+    #[test]
+    fn parse_slash_task_variants() {
+        let tz = FixedOffsetTz { offset_secs: 0 };
+        let now = tz
+            .to_epoch_ms(LocalDateTime {
+                year: 2026,
+                month: 12,
+                day: 16, // Wednesday
+                hour: 10,
+                minute: 0,
+                second: 0,
+            })
+            .unwrap();
+
+        let r = parse_input_with_tz("/task buy milk !2 #groceries due fri 14:00", now, &tz).unwrap();
+        match r.intent {
+            ParsedIntent::Task {
+                title,
+                list_slug,
+                priority,
+                due_at_ms,
+                due_has_time,
+            } => {
+                assert_eq!(title, "buy milk");
+                assert_eq!(list_slug.as_deref(), Some("groceries"));
+                assert_eq!(priority, 2);
+                assert!(due_has_time);
+                let dt = tz.from_epoch_ms(due_at_ms.unwrap());
+                assert_eq!((dt.year, dt.month, dt.day, dt.hour, dt.minute), (2026, 12, 18, 14, 0));
+            }
+            other => panic!("expected task, got {other:?}"),
+        }
+
+        let r2 = parse_input_with_tz("/task \"ship release\" !3 @17:00", now, &tz).unwrap();
+        match r2.intent {
+            ParsedIntent::Task {
+                title,
+                priority,
+                due_has_time,
+                ..
+            } => {
+                assert_eq!(title, "ship release");
+                assert_eq!(priority, 3);
+                assert!(due_has_time);
+            }
+            other => panic!("expected task, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_slash_on_and_recurrences() {
+        let tz = FixedOffsetTz { offset_secs: 0 };
+        // 2026-12-16 (Wednesday) 10:00 UTC
+        let now = tz
+            .to_epoch_ms(LocalDateTime {
+                year: 2026,
+                month: 12,
+                day: 16,
+                hour: 10,
+                minute: 0,
+                second: 0,
+            })
+            .unwrap();
+
+        // /on
+        let on = parse_input_with_tz("/on fri 14:00 dentist", now, &tz).unwrap();
+        match on.intent {
+            ParsedIntent::ScheduledReminder { target_at_ms, label, .. } => {
+                let dt = tz.from_epoch_ms(target_at_ms);
+                assert_eq!((dt.year, dt.month, dt.day, dt.hour, dt.minute), (2026, 12, 18, 14, 0));
+                assert_eq!(label, "dentist");
+            }
+            other => panic!("expected scheduled reminder, got {other:?}"),
+        }
+
+        // /daily
+        let daily = parse_input_with_tz("/daily 21:00 bedtime", now, &tz).unwrap();
+        match daily.intent {
+            ParsedIntent::Recurrence { rule, next_fire_at_ms, label } => {
+                assert_eq!(rule, RecurrenceRule::Daily { hour: 21, minute: 0 });
+                let dt = tz.from_epoch_ms(next_fire_at_ms);
+                assert_eq!((dt.day, dt.hour, dt.minute), (16, 21, 0));
+                assert_eq!(label, "bedtime");
+            }
+            other => panic!("expected recurrence, got {other:?}"),
+        }
+
+        // /weekly
+        let weekly = parse_input_with_tz("/weekly mon,wed 18:00 gym", now, &tz).unwrap();
+        match weekly.intent {
+            ParsedIntent::Recurrence { rule, next_fire_at_ms, label } => {
+                assert_eq!(rule, RecurrenceRule::Weekly { weekdays: vec![0, 2], hour: 18, minute: 0 });
+                let dt = tz.from_epoch_ms(next_fire_at_ms);
+                assert_eq!((dt.day, dt.hour, dt.minute), (16, 18, 0));
+                assert_eq!(label, "gym");
+            }
+            other => panic!("expected recurrence, got {other:?}"),
+        }
+
+        // /monthly
+        let monthly = parse_input_with_tz("/monthly 1st 09:00 rent", now, &tz).unwrap();
+        match monthly.intent {
+            ParsedIntent::Recurrence { rule, next_fire_at_ms, label } => {
+                assert_eq!(rule, RecurrenceRule::Monthly { day: 1, hour: 9, minute: 0 });
+                let dt = tz.from_epoch_ms(next_fire_at_ms);
+                assert_eq!((dt.year, dt.month, dt.day, dt.hour), (2027, 1, 1, 9));
+                assert_eq!(label, "rent");
+            }
+            other => panic!("expected recurrence, got {other:?}"),
+        }
+
+        // /every
+        let every = parse_input_with_tz("/every 45m stretch", now, &tz).unwrap();
+        match every.intent {
+            ParsedIntent::Recurrence { rule, next_fire_at_ms, label } => {
+                assert_eq!(rule, RecurrenceRule::Interval { interval_ms: 45 * 60 * 1000 });
+                assert_eq!(next_fire_at_ms, now + 45 * 60 * 1000);
+                assert_eq!(label, "stretch");
+            }
+            other => panic!("expected recurrence, got {other:?}"),
+        }
+
+        // /list, /rm, /pause
+        assert!(matches!(
+            parse_input_with_tz("/list", now, &tz).unwrap().intent,
+            ParsedIntent::ManageReminders { action: ManageAction::List, query: None }
+        ));
+        assert!(matches!(
+            parse_input_with_tz("/rm bedtime", now, &tz).unwrap().intent,
+            ParsedIntent::ManageReminders { action: ManageAction::Remove, query: Some(_) }
+        ));
+        assert!(matches!(
+            parse_input_with_tz("/pause gym", now, &tz).unwrap().intent,
+            ParsedIntent::ManageReminders { action: ManageAction::Pause, query: Some(_) }
+        ));
+        assert!(parse_input_with_tz("/rm", now, &tz).is_err());
     }
 }

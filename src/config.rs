@@ -57,6 +57,7 @@ pub struct SoundConfig {
     pub muted: bool,
     pub volume: f64,
     pub custom_dir: String,
+    pub scheduled_chime: bool,
 }
 
 impl Default for SoundConfig {
@@ -65,6 +66,27 @@ impl Default for SoundConfig {
             muted: false,
             volume: 0.45,
             custom_dir: String::new(),
+            scheduled_chime: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CalendarConfig {
+    pub enabled: bool,
+    pub paths: Vec<String>,
+    pub lead_minutes: u32,
+    pub lookahead_days: u32,
+}
+
+impl Default for CalendarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            paths: Vec::new(),
+            lead_minutes: 10,
+            lookahead_days: 7,
         }
     }
 }
@@ -77,6 +99,7 @@ pub struct Config {
     pub dnd: DndConfig,
     pub away: AwayConfig,
     pub sound: SoundConfig,
+    pub calendar: CalendarConfig,
 }
 
 impl Default for Config {
@@ -87,6 +110,7 @@ impl Default for Config {
             dnd: DndConfig::default(),
             away: AwayConfig::default(),
             sound: SoundConfig::default(),
+            calendar: CalendarConfig::default(),
         }
     }
 }
@@ -112,6 +136,14 @@ on_away_alert_cmd = ""
 muted = false
 volume = 0.45
 custom_dir = ""
+scheduled_chime = true
+
+[calendar]
+enabled = false
+# Paths to .ics files or khal/vdirsyncer directories
+paths = []
+lead_minutes = 10
+lookahead_days = 7
 "#;
 
 impl Config {

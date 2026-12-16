@@ -5,7 +5,8 @@ use crate::alerts::AlertKind;
 use crate::config::{AutoOpen, Config, DndConfig};
 use crate::db::{
     PomodoroMode, PomodoroPhase, PomodoroProfile, PomodoroStateRecord, PomodoroStatus,
-    PomodoroTodayStats, TaskRecord, TimerKind, TimerRecord, TimerState, TodoListRecord,
+    PomodoroTodayStats, RecurrenceRecord, TaskRecord, TimerKind, TimerRecord, TimerState,
+    TodoListRecord,
 };
 
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -22,6 +23,8 @@ pub struct TimerSnapshot {
     pub fired_at_ms: Option<i64>,
     pub overdue_ms: i64,
     pub snooze_count: i64,
+    pub is_scheduled: bool,
+    pub source_recurrence_id: Option<String>,
 }
 
 impl TimerSnapshot {
@@ -38,6 +41,33 @@ impl TimerSnapshot {
             fired_at_ms: rec.fired_at_ms,
             overdue_ms,
             snooze_count: rec.snooze_count,
+            is_scheduled: rec.is_scheduled,
+            source_recurrence_id: rec.source_recurrence_id.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecurrenceSnapshot {
+    pub id: String,
+    pub label: String,
+    pub rule: crate::parser::RecurrenceRule,
+    pub description: String,
+    pub enabled: bool,
+    pub next_fire_at_ms: i64,
+    pub last_fired_at_ms: Option<i64>,
+}
+
+impl RecurrenceSnapshot {
+    pub fn from_record(rec: &RecurrenceRecord) -> Self {
+        Self {
+            id: rec.id.clone(),
+            label: rec.label.clone(),
+            description: rec.rule.describe(),
+            rule: rec.rule.clone(),
+            enabled: rec.enabled,
+            next_fire_at_ms: rec.next_fire_at_ms,
+            last_fired_at_ms: rec.last_fired_at_ms,
         }
     }
 }
@@ -115,6 +145,7 @@ pub struct UiConfigSnapshot {
     pub dnd: DndConfig,
     pub sound_muted: bool,
     pub sound_volume: f64,
+    pub scheduled_chime: bool,
 }
 
 impl UiConfigSnapshot {
@@ -125,6 +156,7 @@ impl UiConfigSnapshot {
             dnd: cfg.dnd.clone(),
             sound_muted: cfg.sound.muted,
             sound_volume: cfg.sound.volume,
+            scheduled_chime: cfg.sound.scheduled_chime,
         }
     }
 }
@@ -135,6 +167,7 @@ pub struct SnapshotPayload {
     pub server_time_ms: i64,
     pub dnd: bool,
     pub timers: Vec<TimerSnapshot>,
+    pub recurrences: Vec<RecurrenceSnapshot>,
     pub pomodoro: PomodoroSnapshot,
     pub pomodoro_profiles: Vec<PomodoroProfile>,
     pub todo_lists: Vec<TodoListRecord>,
@@ -151,6 +184,7 @@ pub enum ServerMessage {
         server_time_ms: i64,
         dnd: bool,
         timers: Vec<TimerSnapshot>,
+        recurrences: Vec<RecurrenceSnapshot>,
         pomodoro: PomodoroSnapshot,
         pomodoro_profiles: Vec<PomodoroProfile>,
         todo_lists: Vec<TodoListRecord>,
@@ -197,6 +231,7 @@ impl ServerMessage {
             server_time_ms: s.server_time_ms,
             dnd: s.dnd,
             timers: s.timers,
+            recurrences: s.recurrences,
             pomodoro: s.pomodoro,
             pomodoro_profiles: s.pomodoro_profiles,
             todo_lists: s.todo_lists,
@@ -366,6 +401,19 @@ pub enum ClientOp {
     AlertTest {
         kind: AlertKind,
         label: String,
+    },
+    RecurrenceList,
+    RecurrencePause {
+        id: String,
+    },
+    RecurrenceResume {
+        id: String,
+    },
+    RecurrenceDelete {
+        id: String,
+    },
+    CalendarSync {
+        path: Option<String>,
     },
 }
 
@@ -597,6 +645,13 @@ pub fn parse_client_request(line: &str) -> Result<ClientRequest, (String, String
             let label = opt_str("label").unwrap_or_else(|| "Test alert".to_string());
             ClientOp::AlertTest { kind, label }
         }
+        "recurrence.list" => ClientOp::RecurrenceList,
+        "recurrence.pause" => ClientOp::RecurrencePause { id: req_str("id")? },
+        "recurrence.resume" => ClientOp::RecurrenceResume { id: req_str("id")? },
+        "recurrence.delete" => ClientOp::RecurrenceDelete { id: req_str("id")? },
+        "calendar.sync" => ClientOp::CalendarSync {
+            path: opt_str("path"),
+        },
         other => {
             return Err((req_id, format!("unknown op '{other}'")));
         }
