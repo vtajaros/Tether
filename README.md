@@ -20,6 +20,8 @@ Designed for zero background waste:
   - **Clock-time reminders (with automatic next-day rollover):** `at 15:30 standup`, `at 3:30pm standup`, `at 9am`, `tomorrow 9am pay rent`, `tomorrow at 14:00 dentist`
   - **Pomodoro quick-start:** `pomo 25/5`, `pomo 50/10`
 - **Live operations:** pause, resume, `+1m` / `-1m` adjust, reset, dismiss, soft-delete.
+- **Recurring reminders:** schedule daily, selected weekdays, monthly, or fixed-interval reminders with `/daily 21:00 wind down`, `/weekly weekdays 09:00 standup`, `/monthly 1st 09:00 rent`, or `/every 45m stretch`. Use `/list`, `/pause <name or id>`, `/resume <name or id>`, and `/rm <name or id>` to manage reminders and schedules.
+- **Calendar import:** `/import ~/calendar.ics` imports upcoming events from an iCalendar file; `/import` syncs configured paths. Tether also scans calendar directories recursively, imports events within the lookahead window as reminders (timed events alert before their start; all-day events alert at 09:00), and skips already-imported event UIDs.
 
 ### Classic & Progressive Pomodoro Engine
 - **Classic Mode** (default `25m` work / `5m` break): adjustable Work and Break durations, cycle tracking, and daily focus session stats (`completed_focus_today`, `focus_seconds_today`).
@@ -30,11 +32,13 @@ Designed for zero background waste:
 
 ### Sync-Ready Local Storage (SQLite WAL)
 - Single database at `~/.local/share/tether/tether.db` (`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;`).
-- Tables: `sync_meta`, `todo_lists`, `tasks`, `timers`, `pomodoro_profiles`, `pomodoro_state`, `pomodoro_sessions`.
+- Tables: `sync_meta`, `todo_lists`, `tasks`, `timers`, `recurrences`, `pomodoro_profiles`, `pomodoro_state`, `pomodoro_sessions`.
 - All mutable records carry UUIDv7 IDs, `updated_at_ms`, and `deleted_at_ms` soft-delete tombstones for future two-way sync.
+- Recurrence schedules persist locally and compute their next occurrence using the system's local timezone.
 
 ### Alerts, Kitchen-Timer Audio, DND & Away Hook
 - **Built-in synthesized PCM WAV sounds** (`~/.local/share/tether/sounds/{timer,reminder,pomodoro}.wav`) with optional `sound.custom_dir` override.
+- **Scheduled reminder chime toggle:** set `sound.scheduled_chime = false` to keep scheduled/calendar reminders visual while muting their sound; ordinary timer and reminder sounds are unaffected.
 - **Looping digital kitchen-timer alarm** (`timer.wav`) via a dedicated `alarm_timerfd` (30s safety cap) that stops and kills playback instantaneously on Dismiss.
 - **Non-blocking playback** via `pw-play` (PipeWire) → `paplay` → `aplay`, with zombie-free `SIGCHLD` reaping in `signalfd`.
 - **DND policy** (`dnd.timers_alert`, `dnd.reminders_alert`, `dnd.pomodoro_visual_only`) synced live with Quickshell's notification DND & Focus Mode.
@@ -86,6 +90,11 @@ tether parse "remindme 10 min stretch"
 tether quick "1m5s"
 tether quick "at 15:30 standup"
 tether quick "pomo 25/5"
+tether quick "/daily 21:00 wind down"
+tether quick "/weekly mon,wed,fri 18:00 gym"
+tether quick "/on tomorrow 09:00 appointment"
+tether quick "/import ~/calendar.ics"
+tether quick "/import" # sync paths configured below
 
 # Timers & reminders
 tether timer add 5m --label "eggs"
@@ -143,7 +152,16 @@ on_away_alert_cmd = ""
 muted = false
 volume = 0.45
 custom_dir = ""
+scheduled_chime = true
+
+[calendar]
+# Local .ics files or directories (including khal/vdirsyncer calendars)
+paths = ["~/calendars"]
+lead_minutes = 10
+lookahead_days = 7
 ```
+
+`/import` uses the configured calendar paths; a path supplied directly to `/import <path>` overrides them. Timed events create reminders `lead_minutes` before their start, while all-day events are scheduled for 09:00 local time. Re-imports are idempotent by event UID.
 
 ---
 
@@ -153,7 +171,7 @@ custom_dir = ""
 cargo test
 ```
 
-Includes 17 unit tests (natural-language parser, duration/rollover edge cases, config preservation, SQLite seeding, Classic & Progressive Pomodoro cycles, DND rules, WAV synthesis) and 5 integration tests (`SIGKILL` crash recovery, 12-minute suspend/overdue recovery, full CLI/socket lifecycle, `timerfd` Pomodoro completion with linked-task increment & DND visual-only, and away-hook execution).
+Includes 21 unit tests (natural-language and recurrence parsing, calendar `.ics` parsing, duration/rollover edge cases, config preservation, SQLite seeding, Classic & Progressive Pomodoro cycles, DND rules, WAV synthesis) and 5 integration tests (`SIGKILL` crash recovery, 12-minute suspend/overdue recovery, full CLI/socket lifecycle, `timerfd` Pomodoro completion with linked-task increment & DND visual-only, and away-hook execution).
 
 ---
 
