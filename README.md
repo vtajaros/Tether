@@ -19,6 +19,8 @@ Designed for zero background waste:
   - **Relative reminders:** `remindme 10 min tea`, `remind 10m tea`, `in 2h call mom`, `in 45s check kettle`
   - **Clock-time reminders (with automatic next-day rollover):** `at 15:30 standup`, `at 3:30pm standup`, `at 9am`, `tomorrow 9am pay rent`, `tomorrow at 14:00 dentist`
   - **Pomodoro quick-start:** `pomo 25/5`, `pomo 50/10`
+- **`@` shorthand & dated reminders:** `@15:30 tea`, `@3pm call`, `@tom 12:30 get groceries`, `@fri 14:00 dentist`, `@12-25 09:00`. Date words: `today`/`tonight`, `tomorrow`/`tmr`/`tmrw`/`tom`, `nw`/`nextweek` (next Monday), `+3d`, weekday names, `MM-DD`, `YYYY-MM-DD`.
+- **Quick tasks (`/t` or `/task`):** `/t buy milk !2 #groceries due fri 14:00`, `/t get groceries @tom 12:30`, `/t dentist @fri 3pm`, `/t pay rent @tom` (date only = all-day due), `/t call @5pm` (time only rolls to tomorrow if passed). Past due times are rejected.
 - **Live operations:** pause, resume, `+1m` / `-1m` adjust, reset, dismiss, soft-delete.
 - **Recurring reminders:** schedule daily, selected weekdays, monthly, or fixed-interval reminders with `/daily 21:00 wind down`, `/weekly weekdays 09:00 standup`, `/monthly 1st 09:00 rent`, or `/every 45m stretch`. Use `/list`, `/pause <name or id>`, `/resume <name or id>`, and `/rm <name or id>` to manage reminders and schedules.
 - **Calendar import:** `/import ~/calendar.ics` imports upcoming events from an iCalendar file; `/import` syncs configured paths. Tether also scans calendar directories recursively, imports events within the lookahead window as reminders (timed events alert before their start; all-day events alert at 09:00), and skips already-imported event UIDs.
