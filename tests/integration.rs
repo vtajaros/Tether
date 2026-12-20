@@ -597,3 +597,74 @@ custom_dir = ""
     let content = fs::read_to_string(&hook_out).expect("away hook wrote output file");
     assert_eq!(content, "reminder|Reminder|check oven");
 }
+
+#[test]
+fn website_blocker_reconciles_with_focus_mode_pomodoro_and_shutdown() {
+    let env = TestEnv::new("website-blocker");
+    let fake_hosts = env.dir.join("hosts");
+    let base_hosts = "127.0.0.1 localhost\n::1 localhost\n";
+    fs::write(&fake_hosts, base_hosts).expect("seed fake hosts");
+
+    let helper_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("scripts")
+        .join("tether-hosts-helper");
+    assert!(helper_path.exists(), "helper script must exist");
+
+    let daemon = env.spawn_daemon_with_env(&[
+        ("TETHER_HOSTS_HELPER", helper_path.to_str().unwrap()),
+        ("TETHER_HOSTS_NO_SUDO", "1"),
+        ("TETHER_HOSTS_FILE", fake_hosts.to_str().unwrap()),
+    ]);
+
+    // 1. Add blocked domains via /block quick command (still idle -> hosts unchanged)
+    let out = env.run_cli(&["quick", "/block https://www.youtube.com reddit.com", "--json"]);
+    assert!(
+        out.status.success(),
+        "/block failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let snap_idle: Value =
+        serde_json::from_slice(&env.run_cli(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(snap_idle["blocker"]["helper_ready"].as_bool(), Some(true));
+    assert_eq!(snap_idle["blocker"]["active"].as_bool(), Some(false));
+    assert_eq!(fs::read_to_string(&fake_hosts).unwrap(), base_hosts);
+
+    // 2. Turn Focus Mode ON -> hosts file gets blocked entries
+    let out = env.run_cli(&["quick", "/focus on", "--json"]);
+    assert!(out.status.success());
+    let hosts_on = fs::read_to_string(&fake_hosts).unwrap();
+    assert!(hosts_on.contains("# >>> TETHER FOCUS BLOCK >>>"));
+    assert!(hosts_on.contains("0.0.0.0 youtube.com"));
+    assert!(hosts_on.contains("0.0.0.0 www.youtube.com"));
+    assert!(hosts_on.contains("0.0.0.0 reddit.com"));
+
+    // 3. Turn Focus Mode OFF -> hosts file cleanly restored
+    let out = env.run_cli(&["quick", "/focus off", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(fs::read_to_string(&fake_hosts).unwrap(), base_hosts);
+
+    // 4. Start Pomodoro Focus -> hosts file gets blocked entries
+    let out = env.run_cli(&["quick", "/pomo", "--json"]);
+    assert!(out.status.success());
+    let hosts_pomo = fs::read_to_string(&fake_hosts).unwrap();
+    assert!(hosts_pomo.contains("0.0.0.0 youtube.com"));
+
+    // 5. Pause Pomodoro -> unblocks cleanly
+    let out = env.run_cli(&["pomo", "pause", "--json"]);
+    assert!(out.status.success());
+    assert_eq!(fs::read_to_string(&fake_hosts).unwrap(), base_hosts);
+
+    // 6. Resume Pomodoro -> blocks again, then SIGTERM shutdown cleans up hosts!
+    let out = env.run_cli(&["pomo", "resume", "--json"]);
+    assert!(out.status.success());
+    assert!(fs::read_to_string(&fake_hosts)
+        .unwrap()
+        .contains("0.0.0.0 youtube.com"));
+
+    drop(daemon);
+    assert_eq!(
+        fs::read_to_string(&fake_hosts).unwrap(),
+        base_hosts,
+        "daemon shutdown must clear /etc/hosts focus block"
+    );
+}

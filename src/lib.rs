@@ -1,4 +1,5 @@
 pub mod alerts;
+pub mod blocker;
 pub mod calendar;
 pub mod cli;
 pub mod client;

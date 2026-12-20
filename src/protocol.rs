@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::alerts::AlertKind;
+use crate::blocker::BlockerSnapshot;
 use crate::config::{AutoOpen, Config, DndConfig};
 use crate::db::{
     PomodoroMode, PomodoroPhase, PomodoroProfile, PomodoroStateRecord, PomodoroStatus,
@@ -166,6 +167,8 @@ pub struct SnapshotPayload {
     pub protocol: u32,
     pub server_time_ms: i64,
     pub dnd: bool,
+    pub focus_mode: bool,
+    pub blocker: BlockerSnapshot,
     pub timers: Vec<TimerSnapshot>,
     pub recurrences: Vec<RecurrenceSnapshot>,
     pub pomodoro: PomodoroSnapshot,
@@ -183,6 +186,8 @@ pub enum ServerMessage {
         protocol: u32,
         server_time_ms: i64,
         dnd: bool,
+        focus_mode: bool,
+        blocker: BlockerSnapshot,
         timers: Vec<TimerSnapshot>,
         recurrences: Vec<RecurrenceSnapshot>,
         pomodoro: PomodoroSnapshot,
@@ -230,6 +235,8 @@ impl ServerMessage {
             protocol: s.protocol,
             server_time_ms: s.server_time_ms,
             dnd: s.dnd,
+            focus_mode: s.focus_mode,
+            blocker: s.blocker,
             timers: s.timers,
             recurrences: s.recurrences,
             pomodoro: s.pomodoro,
@@ -415,6 +422,21 @@ pub enum ClientOp {
     CalendarSync {
         path: Option<String>,
     },
+    FocusSet {
+        enabled: bool,
+    },
+    FocusToggle,
+    BlockerAdd {
+        domains: Vec<String>,
+    },
+    BlockerRemove {
+        domains: Vec<String>,
+    },
+    BlockerToggle {
+        domain: String,
+        enabled: bool,
+    },
+    BlockerStatus,
 }
 
 pub fn parse_client_request(line: &str) -> Result<ClientRequest, (String, String)> {
@@ -652,6 +674,47 @@ pub fn parse_client_request(line: &str) -> Result<ClientRequest, (String, String
         "calendar.sync" => ClientOp::CalendarSync {
             path: opt_str("path"),
         },
+        "focus.set" => ClientOp::FocusSet {
+            enabled: req_bool("enabled")?,
+        },
+        "focus.toggle" => ClientOp::FocusToggle,
+        "blocker.add" => {
+            let mut domains: Vec<String> = Vec::new();
+            if let Some(arr) = get_field("domains").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        domains.push(s.to_string());
+                    }
+                }
+            } else if let Some(s) = opt_str("domain") {
+                domains.push(s);
+            }
+            if domains.is_empty() {
+                return Err((req_id, "missing 'domains' or 'domain' field".to_string()));
+            }
+            ClientOp::BlockerAdd { domains }
+        }
+        "blocker.remove" => {
+            let mut domains: Vec<String> = Vec::new();
+            if let Some(arr) = get_field("domains").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(s) = v.as_str() {
+                        domains.push(s.to_string());
+                    }
+                }
+            } else if let Some(s) = opt_str("domain") {
+                domains.push(s);
+            }
+            if domains.is_empty() {
+                return Err((req_id, "missing 'domains' or 'domain' field".to_string()));
+            }
+            ClientOp::BlockerRemove { domains }
+        }
+        "blocker.toggle" => ClientOp::BlockerToggle {
+            domain: req_str("domain")?,
+            enabled: req_bool("enabled")?,
+        },
+        "blocker.status" => ClientOp::BlockerStatus,
         other => {
             return Err((req_id, format!("unknown op '{other}'")));
         }

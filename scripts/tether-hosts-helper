@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Locked-down root helper for Tether Focus website blocking.
+
+Only edits the fenced Tether section in /etc/hosts using atomic write + rename.
+Validates every domain argument strictly before touching /etc/hosts.
+"""
+
+import os
+import re
+import sys
+import tempfile
+
+START_MARKER = "# >>> TETHER FOCUS BLOCK >>>"
+END_MARKER = "# <<< TETHER FOCUS BLOCK <<<"
+DOMAIN_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+
+
+def target_hosts_path() -> str:
+    # When running as root (via sudo), ALWAYS hardcode /etc/hosts so callers
+    # cannot redirect writes to arbitrary files via environment variables.
+    if os.geteuid() == 0:
+        return "/etc/hosts"
+    return os.environ.get("TETHER_HOSTS_FILE", "/etc/hosts")
+
+
+def validate_domain(raw: str) -> str:
+    d = raw.strip().lower()
+    if d.startswith("www."):
+        d = d[4:]
+    if not DOMAIN_RE.match(d):
+        raise ValueError(f"invalid domain: {raw!r}")
+    if d == "localhost" or d.endswith(".localhost") or d.endswith(".local"):
+        raise ValueError(f"refusing local domain: {d!r}")
+    return d
+
+
+def render_hosts(existing: str, domains: list[str]) -> str:
+    out_lines: list[str] = []
+    in_block = False
+
+    for line in existing.splitlines():
+        stripped = line.strip()
+        if stripped == START_MARKER:
+            in_block = True
+            continue
+        if stripped == END_MARKER:
+            in_block = False
+            continue
+        if not in_block:
+            out_lines.append(line)
+
+    while out_lines and not out_lines[-1].strip():
+        out_lines.pop()
+
+    result = "\n".join(out_lines)
+    if result:
+        result += "\n"
+
+    if domains:
+        if result:
+            result += "\n"
+        result += START_MARKER + "\n"
+        for d in domains:
+            names = [d]
+            if d.count(".") == 1 and not d.startswith("www."):
+                names.append(f"www.{d}")
+            for name in names:
+                result += f"0.0.0.0 {name}\n"
+                result += f":: {name}\n"
+        result += END_MARKER + "\n"
+
+    return result
+
+
+def atomic_write(path: str, content: str) -> None:
+    parent = os.path.dirname(os.path.abspath(path)) or "/etc"
+    fd, tmp_path = tempfile.mkstemp(prefix=".tether-hosts-", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("usage: tether-hosts-helper <status|clear|apply [domains...]>", file=sys.stderr)
+        return 2
+
+    cmd = argv[1]
+    hosts_path = target_hosts_path()
+
+    if cmd == "status":
+        if not os.path.exists(hosts_path):
+            print(f"missing {hosts_path}", file=sys.stderr)
+            return 1
+        with open(hosts_path, "r", encoding="utf-8") as f:
+            active = START_MARKER in f.read()
+        print("active" if active else "inactive")
+        return 0
+
+    if cmd == "clear":
+        existing = ""
+        if os.path.exists(hosts_path):
+            with open(hosts_path, "r", encoding="utf-8") as f:
+                existing = f.read()
+        updated = render_hosts(existing, [])
+        if updated != existing:
+            atomic_write(hosts_path, updated)
+        print("cleared")
+        return 0
+
+    if cmd == "apply":
+        try:
+            domains = sorted({validate_domain(a) for a in argv[2:]})
+        except ValueError as err:
+            print(str(err), file=sys.stderr)
+            return 2
+        existing = ""
+        if os.path.exists(hosts_path):
+            with open(hosts_path, "r", encoding="utf-8") as f:
+                existing = f.read()
+        updated = render_hosts(existing, domains)
+        if updated != existing:
+            atomic_write(hosts_path, updated)
+        print(f"applied:{len(domains)}")
+        return 0
+
+    print(f"unknown command: {cmd}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

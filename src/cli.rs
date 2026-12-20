@@ -45,6 +45,8 @@ COMMANDS:
   list add "<name>" [--json]
   list ls [--json]
   dnd [on|off|toggle] [--json]
+  focus [on|off|toggle] [--json]              Toggle Focus Mode & website blocking
+  block <add|rm|toggle|list|status> [args]    Manage blocked websites for Focus/Pomodoro
   alert test [timer|reminder|pomodoro] [--json]
   status [--json]                             Show daemon status, timers, and Pomodoro
   watch                                       Stream raw NDJSON events from the daemon
@@ -109,6 +111,8 @@ pub fn run(raw_args: &[String]) -> Result<(), String> {
         "task" | "todo" => cmd_task(&paths, &rest[1..]),
         "list" => cmd_list(&paths, &rest[1..]),
         "dnd" => cmd_dnd(&paths, &rest[1..]),
+        "focus" => cmd_focus(&paths, &rest[1..]),
+        "block" | "blocker" => cmd_block(&paths, &rest[1..]),
         "alert" => cmd_alert(&paths, &rest[1..]),
         "status" => cmd_status(&paths, &rest[1..]),
         "watch" => client::watch_stream(&paths.socket_path),
@@ -890,6 +894,138 @@ fn cmd_dnd(paths: &AppPaths, args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_focus(paths: &AppPaths, args: &[String]) -> Result<(), String> {
+    let mut json_mode = false;
+    let mut mode: Option<&str> = None;
+    for a in args {
+        if a == "--json" {
+            json_mode = true;
+        } else if mode.is_none() {
+            mode = Some(a.as_str());
+        }
+    }
+
+    let data = match mode {
+        Some("on") | Some("true") | Some("1") => {
+            let mut f = Map::new();
+            f.insert("enabled".to_string(), Value::Bool(true));
+            client::send_request(&paths.socket_path, "focus.set", f)?
+        }
+        Some("off") | Some("false") | Some("0") => {
+            let mut f = Map::new();
+            f.insert("enabled".to_string(), Value::Bool(false));
+            client::send_request(&paths.socket_path, "focus.set", f)?
+        }
+        Some("toggle") => client::send_request(&paths.socket_path, "focus.toggle", Map::new())?,
+        None => client::send_request(&paths.socket_path, "snapshot", Map::new())?,
+        Some(other) => {
+            return Err(format!(
+                "invalid focus mode '{other}' (expected on|off|toggle)"
+            ));
+        }
+    };
+
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+    } else {
+        let on = data["focus_mode"].as_bool().unwrap_or(false);
+        let active = data["blocker"]["active"].as_bool().unwrap_or(false);
+        println!(
+            "Focus Mode: {} (website blocker: {})",
+            if on { "on" } else { "off" },
+            if active { "active" } else { "idle" }
+        );
+    }
+    Ok(())
+}
+
+fn cmd_block(paths: &AppPaths, args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("usage: tether block <add|rm|toggle|list|status> [domains...]".to_string());
+    }
+    let mut json_mode = false;
+    let mut rest: Vec<String> = Vec::new();
+    for a in &args[1..] {
+        if a == "--json" {
+            json_mode = true;
+        } else {
+            rest.push(a.clone());
+        }
+    }
+
+    match args[0].as_str() {
+        "add" => {
+            if rest.is_empty() {
+                return Err("usage: tether block add <domain...>".to_string());
+            }
+            let mut f = Map::new();
+            f.insert(
+                "domains".to_string(),
+                Value::Array(rest.into_iter().map(Value::String).collect()),
+            );
+            let data = client::send_request(&paths.socket_path, "blocker.add", f)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                println!("Updated blocked sites.");
+            }
+            Ok(())
+        }
+        "rm" | "remove" | "del" => {
+            if rest.is_empty() {
+                return Err("usage: tether block rm <domain...>".to_string());
+            }
+            let mut f = Map::new();
+            f.insert(
+                "domains".to_string(),
+                Value::Array(rest.into_iter().map(Value::String).collect()),
+            );
+            let data = client::send_request(&paths.socket_path, "blocker.remove", f)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                println!("Removed blocked sites.");
+            }
+            Ok(())
+        }
+        "list" | "ls" => {
+            let data = client::send_request(&paths.socket_path, "snapshot", Map::new())?;
+            let snap: SnapshotPayload = serde_json::from_value(data)
+                .map_err(|e| format!("failed to decode snapshot: {e}"))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap.blocker).unwrap_or_default()
+                );
+                return Ok(());
+            }
+            if snap.blocker.sites.is_empty() {
+                println!("No blocked sites configured.");
+                return Ok(());
+            }
+            for s in &snap.blocker.sites {
+                println!("[{}] {}", if s.enabled { "on " } else { "off" }, s.domain);
+            }
+            Ok(())
+        }
+        "status" => {
+            let data = client::send_request(&paths.socket_path, "blocker.status", Map::new())?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                let b = &data["blocker"];
+                println!(
+                    "Blocker: active={}, helper_ready={}",
+                    b["active"].as_bool().unwrap_or(false),
+                    b["helper_ready"].as_bool().unwrap_or(false)
+                );
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown block subcommand '{other}'")),
+    }
+}
+
 fn cmd_alert(paths: &AppPaths, args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) != Some("test") {
         return Err("usage: tether alert test [timer|reminder|pomodoro] [--json]".to_string());
@@ -931,9 +1067,17 @@ fn cmd_status(paths: &AppPaths, args: &[String]) -> Result<(), String> {
     let snap: SnapshotPayload = serde_json::from_value(data)
         .map_err(|e| format!("failed to decode snapshot: {e}"))?;
     println!(
-        "tether daemon: online (protocol v{}, dnd: {}, active timers: {}, open tasks: {})",
+        "tether daemon: online (protocol v{}, dnd: {}, focus: {}, blocker: {}, active timers: {}, open tasks: {})",
         snap.protocol,
         if snap.dnd { "on" } else { "off" },
+        if snap.focus_mode { "on" } else { "off" },
+        if snap.blocker.active {
+            format!("active ({})", snap.blocker.sites.iter().filter(|s| s.enabled).count())
+        } else if snap.blocker.helper_ready {
+            "armed".to_string()
+        } else {
+            "setup required".to_string()
+        },
         snap.timers.len(),
         snap.tasks.iter().filter(|t| !t.completed).count()
     );

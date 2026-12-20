@@ -123,6 +123,12 @@ CREATE INDEX IF NOT EXISTS idx_pomo_sessions_day
     ON pomodoro_sessions(started_at_ms, phase, completed);
 CREATE INDEX IF NOT EXISTS idx_recurrences_next_fire
     ON recurrences(next_fire_at_ms) WHERE enabled = 1 AND deleted_at_ms IS NULL;
+
+CREATE TABLE IF NOT EXISTS blocked_sites (
+    domain        TEXT PRIMARY KEY,
+    enabled       INTEGER NOT NULL DEFAULT 1,
+    created_at_ms INTEGER NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2772,6 +2778,133 @@ impl Database {
             params![now_ms, task.id],
         );
         Ok(task.id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Blocked Websites
+    // -------------------------------------------------------------------------
+
+    pub fn list_blocked_sites(&self) -> Result<Vec<crate::blocker::BlockedSiteRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT domain, enabled, created_at_ms
+                 FROM blocked_sites
+                 ORDER BY domain ASC",
+            )
+            .map_err(|e| format!("db error preparing list_blocked_sites: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(crate::blocker::BlockedSiteRecord {
+                    domain: r.get(0)?,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    created_at_ms: r.get(2)?,
+                })
+            })
+            .map_err(|e| format!("db error listing blocked_sites: {e}"))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("db error decoding blocked_site: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn enabled_blocked_domains(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT domain FROM blocked_sites WHERE enabled = 1 ORDER BY domain ASC",
+            )
+            .map_err(|e| format!("db error preparing enabled_blocked_domains: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("db error querying enabled_blocked_domains: {e}"))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("db error decoding domain: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn add_blocked_sites(
+        &self,
+        raw_domains: &[String],
+        now_ms: i64,
+    ) -> Result<Vec<crate::blocker::BlockedSiteRecord>, String> {
+        if raw_domains.is_empty() {
+            return Err("provide at least one domain to block".to_string());
+        }
+        let mut added = Vec::new();
+        for raw in raw_domains {
+            let domain = crate::blocker::normalize_domain(raw)?;
+            self.conn
+                .execute(
+                    "INSERT INTO blocked_sites (domain, enabled, created_at_ms)
+                     VALUES (?1, 1, ?2)
+                     ON CONFLICT(domain) DO UPDATE SET enabled = 1",
+                    params![domain, now_ms],
+                )
+                .map_err(|e| format!("db error adding blocked site '{domain}': {e}"))?;
+            added.push(crate::blocker::BlockedSiteRecord {
+                domain,
+                enabled: true,
+                created_at_ms: now_ms,
+            });
+        }
+        Ok(added)
+    }
+
+    pub fn remove_blocked_sites(&self, raw_domains: &[String]) -> Result<Vec<String>, String> {
+        if raw_domains.is_empty() {
+            return Err("provide at least one domain to unblock".to_string());
+        }
+        let mut removed = Vec::new();
+        for raw in raw_domains {
+            let domain = crate::blocker::normalize_domain(raw)?;
+            let count = self
+                .conn
+                .execute("DELETE FROM blocked_sites WHERE domain = ?1", params![domain])
+                .map_err(|e| format!("db error removing blocked site '{domain}': {e}"))?;
+            if count > 0 {
+                removed.push(domain);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub fn set_blocked_site_enabled(
+        &self,
+        raw_domain: &str,
+        enabled: bool,
+    ) -> Result<crate::blocker::BlockedSiteRecord, String> {
+        let domain = crate::blocker::normalize_domain(raw_domain)?;
+        let count = self
+            .conn
+            .execute(
+                "UPDATE blocked_sites SET enabled = ?1 WHERE domain = ?2",
+                params![enabled as i64, domain],
+            )
+            .map_err(|e| format!("db error updating blocked site '{domain}': {e}"))?;
+        if count == 0 {
+            return Err(format!("blocked site not found: {domain}"));
+        }
+        self.conn
+            .query_row(
+                "SELECT domain, enabled, created_at_ms FROM blocked_sites WHERE domain = ?1",
+                params![domain],
+                |r| {
+                    Ok(crate::blocker::BlockedSiteRecord {
+                        domain: r.get(0)?,
+                        enabled: r.get::<_, i64>(1)? != 0,
+                        created_at_ms: r.get(2)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("db error reading blocked site '{domain}': {e}"))
     }
 }
 

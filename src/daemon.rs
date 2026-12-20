@@ -12,10 +12,11 @@ use uuid::Uuid;
 use crate::alerts::{
     dispatch_alert, ensure_builtin_sounds, play_kind_sound_async, AlertEvent, AlertKind,
 };
+use crate::blocker::{BlockerSnapshot, HostsBlocker};
 use crate::config::Config;
 use crate::db::{
     Database, NewTaskInput, PomodoroConfigPatch, PomodoroMode, PomodoroPhase, PomodoroProfile,
-    PomodoroStateRecord, TaskPatch, TimerKind, TimerState,
+    PomodoroStateRecord, PomodoroStatus, TaskPatch, TimerKind, TimerState,
 };
 use crate::parser::{
     format_duration_human, parse_input, LocalDateTime, ManageAction, ParsedIntent, SystemLocalTz,
@@ -142,6 +143,8 @@ struct DaemonState {
     config: Config,
     sounds_dir: PathBuf,
     dnd: bool,
+    focus_mode: bool,
+    blocker: HostsBlocker,
     epfd: OwnedFd,
     timerfd: OwnedFd,
     alarm_timerfd: OwnedFd,
@@ -228,6 +231,29 @@ impl DaemonState {
         )
     }
 
+    fn reconcile_blocker(&mut self) {
+        let pomo_focusing = self
+            .db
+            .get_pomodoro_state()
+            .map(|(st, _)| {
+                st.status == PomodoroStatus::Running && st.phase == PomodoroPhase::Focus
+            })
+            .unwrap_or(false);
+        let should_block = self.focus_mode || pomo_focusing;
+        let domains = self.db.enabled_blocked_domains().unwrap_or_default();
+        self.blocker.reconcile(should_block, &domains);
+    }
+
+    fn build_blocker_snapshot(&self) -> Result<BlockerSnapshot, String> {
+        let sites = self.db.list_blocked_sites()?;
+        Ok(BlockerSnapshot {
+            active: self.blocker.is_active(),
+            helper_ready: self.blocker.is_helper_ready(),
+            last_error: self.blocker.last_error().map(ToOwned::to_owned),
+            sites,
+        })
+    }
+
     fn build_snapshot(&self, now_ms: i64) -> Result<SnapshotPayload, String> {
         let records = self.db.list_active_timers()?;
         let timers: Vec<TimerSnapshot> = records
@@ -244,12 +270,15 @@ impl DaemonState {
         let pomodoro_profiles = self.db.list_pomodoro_profiles()?;
         let todo_lists = self.db.list_todo_lists()?;
         let tasks = self.db.list_tasks(None, true)?;
+        let blocker = self.build_blocker_snapshot()?;
         let next_target_ms = self.db.earliest_running_target()?;
 
         Ok(SnapshotPayload {
             protocol: PROTOCOL_VERSION,
             server_time_ms: now_ms,
             dnd: self.dnd,
+            focus_mode: self.focus_mode,
+            blocker,
             timers,
             recurrences,
             pomodoro,
@@ -667,6 +696,7 @@ impl DaemonState {
         }
 
         if total_fired > 0 {
+            self.reconcile_blocker();
             let snap = self.build_snapshot(now_ms)?;
             frames.push(ServerMessage::from_snapshot(snap).to_ndjson_line());
             for frame in frames {
@@ -934,27 +964,35 @@ impl DaemonState {
                         focus_min,
                         break_min,
                         ..
-                    } => match self
-                        .db
-                        .find_or_create_cadence_profile(*focus_min, *break_min, now_ms)
-                        .and_then(|prof| self.db.pomo_start(Some(&prof.name), None, now_ms))
-                        .and_then(|(st, prof)| self.build_pomo_snapshot(&st, &prof, now_ms))
-                    {
-                        Ok(pomo_snap) => {
-                            self.pending_alerts.retain(|a| a.timer_id != "pomodoro");
-                            state_changed = true;
-                            check_due = true;
-                            ServerMessage::ok(
-                                req_id,
-                                json!({
-                                    "pomodoro": pomo_snap,
-                                    "intent": parsed.intent,
-                                    "preview": parsed.preview,
+                    } => {
+                        let start_res = match (focus_min, break_min) {
+                            (Some(f), Some(b)) => self
+                                .db
+                                .find_or_create_cadence_profile(*f, *b, now_ms)
+                                .and_then(|prof| {
+                                    self.db.pomo_start(Some(&prof.name), None, now_ms)
                                 }),
-                            )
+                            _ => self.db.pomo_start(None, None, now_ms),
+                        };
+                        match start_res
+                            .and_then(|(st, prof)| self.build_pomo_snapshot(&st, &prof, now_ms))
+                        {
+                            Ok(pomo_snap) => {
+                                self.pending_alerts.retain(|a| a.timer_id != "pomodoro");
+                                state_changed = true;
+                                check_due = true;
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "pomodoro": pomo_snap,
+                                        "intent": parsed.intent,
+                                        "preview": parsed.preview,
+                                    }),
+                                )
+                            }
+                            Err(e) => ServerMessage::err(req_id, e),
                         }
-                        Err(e) => ServerMessage::err(req_id, e),
-                    },
+                    }
                     ParsedIntent::ScheduledReminder {
                         duration_ms,
                         target_at_ms,
@@ -1049,6 +1087,59 @@ impl DaemonState {
                                         "skipped": skipped,
                                         "intent": parsed.intent,
                                         "preview": format!("Imported {added} event(s) ({skipped} skipped)"),
+                                    }),
+                                )
+                            }
+                            Err(e) => ServerMessage::err(req_id, e),
+                        }
+                    }
+                    ParsedIntent::Focus { enabled } => {
+                        self.focus_mode = enabled.unwrap_or(!self.focus_mode);
+                        self.reconcile_blocker();
+                        state_changed = true;
+                        let blocker = self.build_blocker_snapshot().ok();
+                        ServerMessage::ok(
+                            req_id,
+                            json!({
+                                "focus_mode": self.focus_mode,
+                                "blocker": blocker,
+                                "intent": parsed.intent,
+                                "preview": if self.focus_mode { "Focus Mode ON" } else { "Focus Mode OFF" },
+                            }),
+                        )
+                    }
+                    ParsedIntent::BlockSites { domains } => {
+                        match self.db.add_blocked_sites(domains, now_ms) {
+                            Ok(added) => {
+                                self.reconcile_blocker();
+                                state_changed = true;
+                                let blocker = self.build_blocker_snapshot().ok();
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "added": added,
+                                        "blocker": blocker,
+                                        "intent": parsed.intent,
+                                        "preview": parsed.preview,
+                                    }),
+                                )
+                            }
+                            Err(e) => ServerMessage::err(req_id, e),
+                        }
+                    }
+                    ParsedIntent::UnblockSites { domains } => {
+                        match self.db.remove_blocked_sites(domains) {
+                            Ok(removed) => {
+                                self.reconcile_blocker();
+                                state_changed = true;
+                                let blocker = self.build_blocker_snapshot().ok();
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "removed": removed,
+                                        "blocker": blocker,
+                                        "intent": parsed.intent,
+                                        "preview": parsed.preview,
                                     }),
                                 )
                             }
@@ -1680,7 +1771,78 @@ impl DaemonState {
                 }
                 Err(e) => ServerMessage::err(req_id, e),
             },
+            // ---- Focus Mode & Website Blocker ----
+            ClientOp::FocusSet { enabled } => {
+                if self.focus_mode != enabled {
+                    self.focus_mode = enabled;
+                    state_changed = true;
+                }
+                self.reconcile_blocker();
+                let blocker = self.build_blocker_snapshot().ok();
+                ServerMessage::ok(
+                    req_id,
+                    json!({
+                        "focus_mode": self.focus_mode,
+                        "blocker": blocker
+                    }),
+                )
+            }
+            ClientOp::FocusToggle => {
+                self.focus_mode = !self.focus_mode;
+                state_changed = true;
+                self.reconcile_blocker();
+                let blocker = self.build_blocker_snapshot().ok();
+                ServerMessage::ok(
+                    req_id,
+                    json!({
+                        "focus_mode": self.focus_mode,
+                        "blocker": blocker
+                    }),
+                )
+            }
+            ClientOp::BlockerAdd { domains } => match self.db.add_blocked_sites(&domains, now_ms) {
+                Ok(added) => {
+                    self.reconcile_blocker();
+                    state_changed = true;
+                    let blocker = self.build_blocker_snapshot().ok();
+                    ServerMessage::ok(req_id, json!({ "added": added, "blocker": blocker }))
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::BlockerRemove { domains } => match self.db.remove_blocked_sites(&domains) {
+                Ok(removed) => {
+                    self.reconcile_blocker();
+                    state_changed = true;
+                    let blocker = self.build_blocker_snapshot().ok();
+                    ServerMessage::ok(req_id, json!({ "removed": removed, "blocker": blocker }))
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::BlockerToggle { domain, enabled } => {
+                match self.db.set_blocked_site_enabled(&domain, enabled) {
+                    Ok(site) => {
+                        self.reconcile_blocker();
+                        state_changed = true;
+                        let blocker = self.build_blocker_snapshot().ok();
+                        ServerMessage::ok(req_id, json!({ "site": site, "blocker": blocker }))
+                    }
+                    Err(e) => ServerMessage::err(req_id, e),
+                }
+            }
+            ClientOp::BlockerStatus => {
+                self.blocker.refresh_status();
+                self.reconcile_blocker();
+                state_changed = true;
+                match self.build_blocker_snapshot() {
+                    Ok(blocker) => ServerMessage::ok(req_id, json!({ "blocker": blocker })),
+                    Err(e) => ServerMessage::err(req_id, e),
+                }
+            }
         };
+
+        if state_changed {
+            self.reconcile_blocker();
+        }
 
         let resp_line = response.to_ndjson_line();
         self.send_to_client(fd, resp_line.as_bytes());
@@ -1865,6 +2027,8 @@ pub fn run_daemon(paths: &AppPaths) -> Result<(), String> {
         config,
         sounds_dir,
         dnd: false,
+        focus_mode: false,
+        blocker: HostsBlocker::new(),
         epfd,
         timerfd,
         alarm_timerfd,
@@ -1874,8 +2038,9 @@ pub fn run_daemon(paths: &AppPaths) -> Result<(), String> {
         pending_alerts: Vec::new(),
     };
 
-    // Startup recovery: transition any overdue timers or Pomodoro phase and arm timerfd.
+    // Startup recovery: transition any overdue timers or Pomodoro phase, reconcile /etc/hosts blocker, and arm timerfd.
     state.process_due_work()?;
+    state.reconcile_blocker();
 
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
 
@@ -1922,6 +2087,7 @@ pub fn run_daemon(paths: &AppPaths) -> Result<(), String> {
                     }
                 }
                 if should_exit {
+                    state.blocker.clear_on_shutdown();
                     state.stop_alarm_loop();
                     reap_children_nonblocking();
                     return Ok(());
