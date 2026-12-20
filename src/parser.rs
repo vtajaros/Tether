@@ -451,7 +451,7 @@ pub fn parse_input_with_tz(
         return parse_at_shorthand(after_at, &tokens[1..], now_ms, tz);
     }
     match first_lower.as_str() {
-        "/t" => parse_slash_task(trimmed, now_ms, tz),
+        "/t" | "/task" => parse_slash_task(trimmed, now_ms, tz),
         "/every" => parse_slash_every(&tokens[1..], now_ms, tz),
         "/pomo" => parse_pomodoro(&tokens[1..]),
         "/focus" => parse_slash_focus(&tokens[1..]),
@@ -789,14 +789,31 @@ fn parse_weekday_name(s: &str) -> Option<u8> {
 }
 
 /// Parse a date token relative to `now_dt`:
-/// `today`, `tomorrow`/`tmr`, weekday (`mon`..`sun`), `MM-DD`, or `YYYY-MM-DD`.
+/// `today`/`tonight`, `tomorrow`/`tmr`/`tom`, `nw`/`nextweek`, `+Nd`, weekday (`mon`..`sun`), `MM-DD`, or `YYYY-MM-DD`.
 fn parse_date_token(token: &str, now_dt: LocalDateTime) -> Result<(i32, u32, u32), String> {
     let lower = token.to_ascii_lowercase();
     if lower == "today" {
         return Ok((now_dt.year, now_dt.month, now_dt.day));
     }
-    if lower == "tomorrow" || lower == "tmr" {
+    if lower == "tonight" {
+        return Ok((now_dt.year, now_dt.month, now_dt.day));
+    }
+    if matches!(lower.as_str(), "tomorrow" | "tmr" | "tmrw" | "tom") {
         return Ok(add_days_civil(now_dt.year, now_dt.month, now_dt.day, 1));
+    }
+    if matches!(lower.as_str(), "nw" | "nextweek") {
+        // Next Monday (strictly in the future).
+        let today_wd = weekday_of(now_dt.year, now_dt.month, now_dt.day) as i64;
+        let delta = (7 - today_wd).rem_euclid(7);
+        let delta = if delta == 0 { 7 } else { delta };
+        return Ok(add_days_civil(now_dt.year, now_dt.month, now_dt.day, delta));
+    }
+    if let Some(n) = lower.strip_prefix('+').and_then(|r| r.strip_suffix('d')) {
+        if let Ok(n) = n.parse::<i64>() {
+            if (1..=3650).contains(&n) {
+                return Ok(add_days_civil(now_dt.year, now_dt.month, now_dt.day, n));
+            }
+        }
     }
     if let Some(target_wd) = parse_weekday_name(&lower) {
         let today_wd = weekday_of(now_dt.year, now_dt.month, now_dt.day);
@@ -1156,11 +1173,11 @@ fn parse_slash_task(
 ) -> Result<ParseResult, String> {
     // Strip leading `/t`
     let after = full_input
-        .get(2..)
-        .unwrap_or("")
+        .split_once(char::is_whitespace)
+        .map_or("", |(_, r)| r)
         .trim();
     if after.is_empty() {
-        return Err("usage: /t <title> [!1-3] [#list] [due <date> | @<time>]".to_string());
+        return Err("usage: /t <title> [!1-3] [#list] [due <date> | @<time> | @<date> [time]]".to_string());
     }
 
     // Tokenize while preserving a quoted title segment if present
@@ -1220,6 +1237,30 @@ fn parse_slash_task(
             }
         }
         if let Some(time_part) = tok.strip_prefix('@') {
+            // `@<date> [time]` (e.g. `@tom 12:30`, `@fri`) or `@<time>`.
+            if let Ok((y, m, d)) = parse_date_token(time_part, now_dt) {
+                let rest: Vec<&str> = tokens[i + 1..].iter().map(String::as_str).collect();
+                let (hour, minute, has_time, used) = match consume_clock_time(&rest) {
+                    Ok(((h, mi), n)) => (h, mi, true, n),
+                    Err(_) => (23, 59, false, 0),
+                };
+                let target = LocalDateTime { year: y, month: m, day: d, hour, minute, second: 0 };
+                let ms = tz.to_epoch_ms(target)?;
+                if has_time && ms <= now_ms {
+                    return Err(format!(
+                        "due time {y:04}-{m:02}-{d:02} {hour:02}:{minute:02} is in the past"
+                    ));
+                }
+                due_at_ms = Some(ms);
+                due_has_time = has_time;
+                due_label = Some(if has_time {
+                    format!("{y:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+                } else {
+                    format!("{y:04}-{m:02}-{d:02}")
+                });
+                i += 1 + used;
+                continue;
+            }
             let slice = [time_part];
             let ((hour, minute), _) = consume_clock_time(&slice)?;
             let cand = LocalDateTime {
@@ -2039,7 +2080,6 @@ mod tests {
             "/weekly mon 18:00 gym",
             "/monthly 1 09:00 rent",
             "/on fri 14:00 dentist",
-            "/task buy milk",
             "/block",
             "/block localhost",
             "/focus maybe",
@@ -2321,5 +2361,70 @@ mod tests {
             ParsedIntent::ManageReminders { action: ManageAction::Pause, query: Some(_) }
         ));
         assert!(parse_input_with_tz("/rm", now, &tz).is_err());
+    }
+
+    #[test]
+    fn tom_alias_and_dated_tasks() {
+        let tz = FixedOffsetTz { offset_secs: 0 };
+        let now = tz
+            .to_epoch_ms(LocalDateTime { year: 2026, month: 12, day: 16, hour: 10, minute: 0, second: 0 })
+            .unwrap(); // Wednesday
+
+        let ymdhm = |ms: i64| {
+            let d = tz.from_epoch_ms(ms);
+            (d.year, d.month, d.day, d.hour, d.minute)
+        };
+
+        // `@tom` reminder
+        match parse_input_with_tz("@tom 12:30 get groceries", now, &tz).unwrap().intent {
+            ParsedIntent::ScheduledReminder { target_at_ms, label, .. } => {
+                assert_eq!(ymdhm(target_at_ms), (2026, 12, 17, 12, 30));
+                assert_eq!(label, "get groceries");
+            }
+            other => panic!("got {other:?}"),
+        }
+        // other aliases
+        for (inp, want) in [("@tmrw 9am x", (2026, 12, 17, 9, 0)), ("@+3d 9am x", (2026, 12, 19, 9, 0)),
+                            ("@nw 9am x", (2026, 12, 21, 9, 0)), ("@tonight 9pm x", (2026, 12, 16, 21, 0))] {
+            match parse_input_with_tz(inp, now, &tz).unwrap().intent {
+                ParsedIntent::ScheduledReminder { target_at_ms, .. } => assert_eq!(ymdhm(target_at_ms), want, "{inp}"),
+                other => panic!("got {other:?}"),
+            }
+        }
+
+        // `/t` with date + time
+        match parse_input_with_tz("/t get groceries @tom 12:30 !1", now, &tz).unwrap().intent {
+            ParsedIntent::Task { title, due_at_ms, due_has_time, priority, .. } => {
+                assert_eq!(title, "get groceries");
+                assert_eq!(priority, 1);
+                assert!(due_has_time);
+                assert_eq!(ymdhm(due_at_ms.unwrap()), (2026, 12, 17, 12, 30));
+            }
+            other => panic!("got {other:?}"),
+        }
+        // `/task` alias, date with am/pm and trailing title words
+        match parse_input_with_tz("/task @fri 3pm dentist", now, &tz).unwrap().intent {
+            ParsedIntent::Task { title, due_at_ms, .. } => {
+                assert_eq!(title, "dentist");
+                assert_eq!(ymdhm(due_at_ms.unwrap()), (2026, 12, 18, 15, 0));
+            }
+            other => panic!("got {other:?}"),
+        }
+        // date only => all-day due
+        match parse_input_with_tz("/t pay rent @tom", now, &tz).unwrap().intent {
+            ParsedIntent::Task { title, due_at_ms, due_has_time, .. } => {
+                assert_eq!(title, "pay rent");
+                assert!(!due_has_time);
+                assert_eq!(tz.from_epoch_ms(due_at_ms.unwrap()).day, 17);
+            }
+            other => panic!("got {other:?}"),
+        }
+        // plain `@time` unchanged
+        match parse_input_with_tz("/t call @5pm", now, &tz).unwrap().intent {
+            ParsedIntent::Task { due_at_ms, .. } => assert_eq!(ymdhm(due_at_ms.unwrap()), (2026, 12, 16, 17, 0)),
+            other => panic!("got {other:?}"),
+        }
+        // past time today rejected
+        assert!(parse_input_with_tz("/t x @today 9am", now, &tz).is_err());
     }
 }
