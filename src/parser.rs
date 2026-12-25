@@ -417,6 +417,11 @@ pub enum ParsedIntent {
     UnblockSites {
         domains: Vec<String>,
     },
+    Countdown {
+        target_at_ms: i64,
+        has_time: bool,
+        label: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +457,7 @@ pub fn parse_input_with_tz(
     }
     match first_lower.as_str() {
         "/t" | "/task" => parse_slash_task(trimmed, now_ms, tz),
+        "/cd" | "/countdown" | "/until" => parse_slash_countdown(&tokens[1..], now_ms, tz),
         "/every" => parse_slash_every(&tokens[1..], now_ms, tz),
         "/pomo" => parse_pomodoro(&tokens[1..]),
         "/focus" => parse_slash_focus(&tokens[1..]),
@@ -517,7 +523,7 @@ pub fn parse_input_with_tz(
                 parse_timer(&tokens, now_ms, tz)
             } else {
                 Err(format!(
-                    "unrecognized command '{}'; try 10m, @15:30, @fri 14:00, /t, /every, /pomo, /focus, /block, /unblock, /rm, /pause, or /resume",
+                    "unrecognized command '{}'; try 10m, @15:30, @fri 14:00, /cd, /t, /every, /pomo, /focus, /block, /unblock, /rm, /pause, or /resume",
                     tokens[0]
                 ))
             }
@@ -1073,6 +1079,324 @@ fn parse_slash_every(
         },
         preview,
     })
+}
+
+fn parse_month_name(s: &str) -> Option<u32> {
+    match s.trim_end_matches(',').to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+pub(crate) fn month_short(m: u32) -> &'static str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "?",
+    }
+}
+
+fn parse_day_number(token: &str) -> Option<u32> {
+    let trimmed = token.trim_end_matches(',');
+    parse_month_day(trimmed).ok()
+}
+
+fn parse_year_number(token: &str) -> Option<i32> {
+    let trimmed = token.trim_end_matches(',');
+    if trimmed.len() == 4 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i32 = trimmed.parse().ok()?;
+        if (1970..=2999).contains(&y) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn resolve_month_day_year(
+    month: u32,
+    day: u32,
+    explicit_year: Option<i32>,
+    now_dt: LocalDateTime,
+) -> Result<(i32, u32, u32), String> {
+    let today_days = days_from_civil(now_dt.year as i64, now_dt.month as i64, now_dt.day as i64);
+    let year = match explicit_year {
+        Some(y) => y,
+        None => {
+            let max_this_year = days_in_month(now_dt.year, month);
+            if day <= max_this_year {
+                let cand = days_from_civil(now_dt.year as i64, month as i64, day as i64);
+                if cand < today_days {
+                    now_dt.year + 1
+                } else {
+                    now_dt.year
+                }
+            } else {
+                now_dt.year + 1
+            }
+        }
+    };
+    if day == 0 || day > days_in_month(year, month) {
+        return Err(format!("invalid date: {} {day}, {year}", month_short(month)));
+    }
+    Ok((year, month, day))
+}
+
+fn parse_relative_days_token(token: &str) -> Option<i64> {
+    let lower = token.to_ascii_lowercase();
+    if let Some(n) = lower.strip_suffix('d') {
+        if let Ok(v) = n.parse::<i64>() {
+            if (1..=3650).contains(&v) {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(n) = lower.strip_suffix('w') {
+        if let Ok(v) = n.parse::<i64>() {
+            if (1..=520).contains(&v) {
+                return Some(v * 7);
+            }
+        }
+    }
+    None
+}
+
+/// Silent countdown command:
+/// `/cd <date> [time] <label>` (aliases: `/countdown`, `/until`)
+/// Examples:
+/// - `/cd 2027-01-13 Strat Python Exam`
+/// - `/cd jan 13 Strat Python Exam`
+/// - `/cd jan 13 14:00 Exam`
+/// - `/cd tomorrow Dentist`
+/// - `/cd in 5d Launch`
+fn parse_slash_countdown(
+    tokens: &[&str],
+    now_ms: i64,
+    tz: &impl TimeZone,
+) -> Result<ParseResult, String> {
+    if tokens.is_empty() {
+        return Err(
+            "usage: /cd <date> [time] <label> (e.g. /cd jan 13 Strat Python Exam, /cd 2027-01-13 14:00 Exam)"
+                .to_string(),
+        );
+    }
+
+    let now_dt = tz.from_epoch_ms(now_ms);
+    let today_days = days_from_civil(now_dt.year as i64, now_dt.month as i64, now_dt.day as i64);
+
+    let first_lower = tokens[0].to_ascii_lowercase();
+    let (target_at_ms, has_time, consumed_date_time): (i64, bool, usize) =
+        if first_lower == "in" && tokens.len() >= 2 {
+            // Check pure day/week first (`in 5d`, `in 2w`) so it targets local midnight unless a time follows
+            if let Some(delta_days) = parse_relative_days_token(tokens[1]) {
+                let (y, m, d) = add_days_civil(now_dt.year, now_dt.month, now_dt.day, delta_days);
+                let mut idx = 2;
+                let (hour, minute, has_t) = consume_optional_countdown_time(tokens, &mut idx);
+                let ms = tz.to_epoch_ms(LocalDateTime {
+                    year: y,
+                    month: m,
+                    day: d,
+                    hour,
+                    minute,
+                    second: 0,
+                })?;
+                (ms, has_t, idx)
+            } else {
+                let (dur_ms, used) = consume_duration(&tokens[1..])?;
+                let ms = now_ms
+                    .checked_add(dur_ms)
+                    .ok_or_else(|| "countdown duration overflow".to_string())?;
+                (ms, true, 1 + used)
+            }
+        } else if first_lower == "next" && tokens.len() >= 2 {
+            if let Some(target_wd) = parse_weekday_name(tokens[1]) {
+                let today_wd = weekday_of(now_dt.year, now_dt.month, now_dt.day);
+                let mut delta = ((target_wd as i64) - (today_wd as i64)).rem_euclid(7);
+                if delta == 0 {
+                    delta = 7;
+                }
+                let (y, m, d) = add_days_civil(now_dt.year, now_dt.month, now_dt.day, delta);
+                let mut idx = 2;
+                let (hour, minute, has_t) = consume_optional_countdown_time(tokens, &mut idx);
+                let ms = tz.to_epoch_ms(LocalDateTime {
+                    year: y,
+                    month: m,
+                    day: d,
+                    hour,
+                    minute,
+                    second: 0,
+                })?;
+                (ms, has_t, idx)
+            } else {
+                return Err(format!(
+                    "expected weekday after 'next' (e.g. /cd next mon Launch), got '{}'",
+                    tokens[1]
+                ));
+            }
+        } else if let Some(month) = parse_month_name(tokens[0]) {
+            if tokens.len() < 2 {
+                return Err(format!("missing day after '{}' (e.g. /cd {} 13 Exam)", tokens[0], tokens[0]));
+            }
+            let day = parse_day_number(tokens[1])
+                .ok_or_else(|| format!("invalid day '{}' after '{}'", tokens[1], tokens[0]))?;
+            let mut idx = 2;
+            let explicit_year = if idx < tokens.len() {
+                if let Some(y) = parse_year_number(tokens[idx]) {
+                    idx += 1;
+                    Some(y)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (y, m, d) = resolve_month_day_year(month, day, explicit_year, now_dt)?;
+            let (hour, minute, has_t) = consume_optional_countdown_time(tokens, &mut idx);
+            let ms = tz.to_epoch_ms(LocalDateTime {
+                year: y,
+                month: m,
+                day: d,
+                hour,
+                minute,
+                second: 0,
+            })?;
+            (ms, has_t, idx)
+        } else if tokens.len() >= 2
+            && parse_day_number(tokens[0]).is_some()
+            && parse_month_name(tokens[1]).is_some()
+        {
+            let day = parse_day_number(tokens[0]).unwrap();
+            let month = parse_month_name(tokens[1]).unwrap();
+            let mut idx = 2;
+            let explicit_year = if idx < tokens.len() {
+                if let Some(y) = parse_year_number(tokens[idx]) {
+                    idx += 1;
+                    Some(y)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (y, m, d) = resolve_month_day_year(month, day, explicit_year, now_dt)?;
+            let (hour, minute, has_t) = consume_optional_countdown_time(tokens, &mut idx);
+            let ms = tz.to_epoch_ms(LocalDateTime {
+                year: y,
+                month: m,
+                day: d,
+                hour,
+                minute,
+                second: 0,
+            })?;
+            (ms, has_t, idx)
+        } else if let Ok((y, m, d)) = parse_date_token(tokens[0], now_dt) {
+            let mut idx = 1;
+            let (hour, minute, has_t) = consume_optional_countdown_time(tokens, &mut idx);
+            let ms = tz.to_epoch_ms(LocalDateTime {
+                year: y,
+                month: m,
+                day: d,
+                hour,
+                minute,
+                second: 0,
+            })?;
+            (ms, has_t, idx)
+        } else if let Some(delta_days) = parse_relative_days_token(tokens[0]) {
+            let (y, m, d) = add_days_civil(now_dt.year, now_dt.month, now_dt.day, delta_days);
+            let mut idx = 1;
+            let (hour, minute, has_t) = consume_optional_countdown_time(tokens, &mut idx);
+            let ms = tz.to_epoch_ms(LocalDateTime {
+                year: y,
+                month: m,
+                day: d,
+                hour,
+                minute,
+                second: 0,
+            })?;
+            (ms, has_t, idx)
+        } else {
+            return Err(format!(
+                "invalid date '{}' (try YYYY-MM-DD, jan 13, tomorrow, fri, or in 5d)",
+                tokens[0]
+            ));
+        };
+
+    let target_dt = tz.from_epoch_ms(target_at_ms);
+    let target_days =
+        days_from_civil(target_dt.year as i64, target_dt.month as i64, target_dt.day as i64);
+    if target_days < today_days {
+        return Err(format!(
+            "countdown date {:04}-{:02}-{:02} is in the past",
+            target_dt.year, target_dt.month, target_dt.day
+        ));
+    }
+
+    let label = clean_label(&tokens[consumed_date_time..]);
+    if label.is_empty() {
+        return Err("missing label for countdown (e.g. /cd jan 13 Strat Python Exam)".to_string());
+    }
+
+    let date_part = if target_dt.year != now_dt.year {
+        format!(
+            "{} {}, {}",
+            month_short(target_dt.month),
+            target_dt.day,
+            target_dt.year
+        )
+    } else {
+        format!("{} {}", month_short(target_dt.month), target_dt.day)
+    };
+    let when_str = if has_time {
+        format!("{date_part} {:02}:{:02}", target_dt.hour, target_dt.minute)
+    } else {
+        date_part
+    };
+
+    Ok(ParseResult {
+        intent: ParsedIntent::Countdown {
+            target_at_ms,
+            has_time,
+            label: label.clone(),
+        },
+        preview: format!("Countdown {when_str} — {label}"),
+    })
+}
+
+fn consume_optional_countdown_time(tokens: &[&str], idx: &mut usize) -> (u32, u32, bool) {
+    if *idx >= tokens.len() {
+        return (0, 0, false);
+    }
+    let start = if tokens[*idx].eq_ignore_ascii_case("at") && *idx + 1 < tokens.len() {
+        *idx + 1
+    } else {
+        *idx
+    };
+    if let Ok(((h, m), used)) = consume_clock_time(&tokens[start..]) {
+        *idx = start + used;
+        (h, m, true)
+    } else {
+        (0, 0, false)
+    }
 }
 
 fn parse_slash_focus(tokens: &[&str]) -> Result<ParseResult, String> {
@@ -2426,5 +2750,80 @@ mod tests {
         }
         // past time today rejected
         assert!(parse_input_with_tz("/t x @today 9am", now, &tz).is_err());
+    }
+
+    #[test]
+    fn parses_slash_countdown_variants() {
+        let tz = FixedOffsetTz { offset_secs: 8 * 3600 };
+        // Thu 2026-12-24 21:55 local
+        let now = tz
+            .to_epoch_ms(LocalDateTime {
+                year: 2026,
+                month: 12,
+                day: 24,
+                hour: 21,
+                minute: 55,
+                second: 0,
+            })
+            .unwrap();
+        let ymdhm = |ms: i64| {
+            let d = tz.from_epoch_ms(ms);
+            (d.year, d.month, d.day, d.hour, d.minute)
+        };
+
+        // Month + day rolls to next year
+        match parse_input_with_tz("/cd jan 13 Strat Python Exam", now, &tz)
+            .unwrap()
+            .intent
+        {
+            ParsedIntent::Countdown {
+                target_at_ms,
+                has_time,
+                label,
+            } => {
+                assert_eq!(label, "Strat Python Exam");
+                assert!(!has_time);
+                assert_eq!(ymdhm(target_at_ms), (2027, 1, 13, 0, 0));
+            }
+            other => panic!("got {other:?}"),
+        }
+
+        // ISO date + time
+        match parse_input_with_tz("/countdown 2027-01-13 14:30 Exam", now, &tz)
+            .unwrap()
+            .intent
+        {
+            ParsedIntent::Countdown {
+                target_at_ms,
+                has_time,
+                label,
+            } => {
+                assert_eq!(label, "Exam");
+                assert!(has_time);
+                assert_eq!(ymdhm(target_at_ms), (2027, 1, 13, 14, 30));
+            }
+            other => panic!("got {other:?}"),
+        }
+
+        // Relative days
+        match parse_input_with_tz("/until in 5d Launch", now, &tz)
+            .unwrap()
+            .intent
+        {
+            ParsedIntent::Countdown {
+                target_at_ms,
+                has_time,
+                label,
+            } => {
+                assert_eq!(label, "Launch");
+                assert!(!has_time);
+                assert_eq!(ymdhm(target_at_ms), (2026, 12, 29, 0, 0));
+            }
+            other => panic!("got {other:?}"),
+        }
+
+        // Past date rejected; missing label rejected
+        assert!(parse_input_with_tz("/cd 2026-12-20 Past", now, &tz).is_err());
+        assert!(parse_input_with_tz("/cd jan 13", now, &tz).is_err());
     }
 }

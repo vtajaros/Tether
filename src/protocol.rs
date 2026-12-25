@@ -48,6 +48,24 @@ impl TimerSnapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountdownSource {
+    Calendar,
+    Custom,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountdownSnapshot {
+    pub id: String,
+    pub source: CountdownSource,
+    pub label: String,
+    pub target_at_ms: i64,
+    pub has_time: bool,
+    pub date_label: String,
+    pub is_today: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecurrenceSnapshot {
     pub id: String,
@@ -171,6 +189,10 @@ pub struct SnapshotPayload {
     pub blocker: BlockerSnapshot,
     pub timers: Vec<TimerSnapshot>,
     pub recurrences: Vec<RecurrenceSnapshot>,
+    #[serde(default)]
+    pub countdowns: Vec<CountdownSnapshot>,
+    #[serde(default)]
+    pub hidden_calendar_countdowns: usize,
     pub pomodoro: PomodoroSnapshot,
     pub pomodoro_profiles: Vec<PomodoroProfile>,
     pub todo_lists: Vec<TodoListRecord>,
@@ -190,6 +212,10 @@ pub enum ServerMessage {
         blocker: BlockerSnapshot,
         timers: Vec<TimerSnapshot>,
         recurrences: Vec<RecurrenceSnapshot>,
+        #[serde(default)]
+        countdowns: Vec<CountdownSnapshot>,
+        #[serde(default)]
+        hidden_calendar_countdowns: usize,
         pomodoro: PomodoroSnapshot,
         pomodoro_profiles: Vec<PomodoroProfile>,
         todo_lists: Vec<TodoListRecord>,
@@ -239,6 +265,8 @@ impl ServerMessage {
             blocker: s.blocker,
             timers: s.timers,
             recurrences: s.recurrences,
+            countdowns: s.countdowns,
+            hidden_calendar_countdowns: s.hidden_calendar_countdowns,
             pomodoro: s.pomodoro,
             pomodoro_profiles: s.pomodoro_profiles,
             todo_lists: s.todo_lists,
@@ -437,6 +465,19 @@ pub enum ClientOp {
         enabled: bool,
     },
     BlockerStatus,
+    CountdownAdd {
+        label: String,
+        target_at_ms: i64,
+        has_time: bool,
+    },
+    CountdownDelete {
+        id: String,
+    },
+    CountdownHide {
+        id: String,
+    },
+    CountdownUnhideAll,
+    CountdownList,
 }
 
 pub fn parse_client_request(line: &str) -> Result<ClientRequest, (String, String)> {
@@ -715,6 +756,21 @@ pub fn parse_client_request(line: &str) -> Result<ClientRequest, (String, String
             enabled: req_bool("enabled")?,
         },
         "blocker.status" => ClientOp::BlockerStatus,
+        "countdown.add" => ClientOp::CountdownAdd {
+            label: req_str("label")?,
+            target_at_ms: req_i64("target_at_ms")?,
+            has_time: get_field("has_time")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        },
+        "countdown.delete" => ClientOp::CountdownDelete {
+            id: req_str("id")?,
+        },
+        "countdown.hide" => ClientOp::CountdownHide {
+            id: req_str("id")?,
+        },
+        "countdown.unhide_all" => ClientOp::CountdownUnhideAll,
+        "countdown.list" => ClientOp::CountdownList,
         other => {
             return Err((req_id, format!("unknown op '{other}'")));
         }

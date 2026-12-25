@@ -129,6 +129,24 @@ CREATE TABLE IF NOT EXISTS blocked_sites (
     enabled       INTEGER NOT NULL DEFAULT 1,
     created_at_ms INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS countdowns (
+    id            TEXT PRIMARY KEY,
+    label         TEXT NOT NULL,
+    target_at_ms  INTEGER NOT NULL,
+    has_time      INTEGER NOT NULL DEFAULT 0,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    deleted_at_ms INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_countdowns_target
+    ON countdowns(target_at_ms) WHERE deleted_at_ms IS NULL;
+
+CREATE TABLE IF NOT EXISTS hidden_calendar_countdowns (
+    event_key    TEXT PRIMARY KEY,
+    hidden_at_ms INTEGER NOT NULL
+);
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -215,6 +233,16 @@ pub struct RecurrenceRecord {
     pub enabled: bool,
     pub next_fire_at_ms: i64,
     pub last_fired_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CountdownRecord {
+    pub id: String,
+    pub label: String,
+    pub target_at_ms: i64,
+    pub has_time: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -2905,6 +2933,168 @@ impl Database {
                 },
             )
             .map_err(|e| format!("db error reading blocked site '{domain}': {e}"))
+    }
+
+    // ---- Silent Countdowns & Hidden Calendar Events ----
+
+    fn row_to_countdown(row: &rusqlite::Row<'_>) -> rusqlite::Result<CountdownRecord> {
+        Ok(CountdownRecord {
+            id: row.get(0)?,
+            label: row.get(1)?,
+            target_at_ms: row.get(2)?,
+            has_time: row.get::<_, i64>(3)? != 0,
+            created_at_ms: row.get(4)?,
+            updated_at_ms: row.get(5)?,
+        })
+    }
+
+    pub fn add_countdown(
+        &self,
+        label: &str,
+        target_at_ms: i64,
+        has_time: bool,
+        now_ms: i64,
+    ) -> Result<CountdownRecord, String> {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err("countdown label cannot be empty".to_string());
+        }
+        let id = Uuid::now_v7().to_string();
+        self.conn
+            .execute(
+                "INSERT INTO countdowns (id, label, target_at_ms, has_time, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![id, label, target_at_ms, i64::from(has_time), now_ms],
+            )
+            .map_err(|e| format!("db error inserting countdown: {e}"))?;
+        Ok(CountdownRecord {
+            id,
+            label: label.to_string(),
+            target_at_ms,
+            has_time,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    pub fn list_countdowns(&self) -> Result<Vec<CountdownRecord>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, label, target_at_ms, has_time, created_at_ms, updated_at_ms
+                 FROM countdowns
+                 WHERE deleted_at_ms IS NULL
+                 ORDER BY target_at_ms ASC, created_at_ms ASC",
+            )
+            .map_err(|e| format!("db error preparing countdown list: {e}"))?;
+        let rows = stmt
+            .query_map([], Self::row_to_countdown)
+            .map_err(|e| format!("db error querying countdowns: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("db error reading countdown row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn resolve_countdown(&self, id_or_query: &str) -> Result<CountdownRecord, String> {
+        let trimmed = id_or_query.trim();
+        if trimmed.is_empty() {
+            return Err("countdown id or label is required".to_string());
+        }
+        if let Some(exact) = self
+            .conn
+            .query_row(
+                "SELECT id, label, target_at_ms, has_time, created_at_ms, updated_at_ms
+                 FROM countdowns
+                 WHERE id = ?1 AND deleted_at_ms IS NULL",
+                params![trimmed],
+                Self::row_to_countdown,
+            )
+            .optional()
+            .map_err(|e| format!("db error looking up countdown: {e}"))?
+        {
+            return Ok(exact);
+        }
+
+        let all = self.list_countdowns()?;
+        let prefix_matches: Vec<CountdownRecord> = all
+            .iter()
+            .filter(|c| c.id.starts_with(trimmed))
+            .cloned()
+            .collect();
+        if prefix_matches.len() == 1 {
+            return Ok(prefix_matches[0].clone());
+        }
+        if prefix_matches.len() > 1 {
+            return Err(format!("ambiguous countdown id prefix: {trimmed}"));
+        }
+
+        let q_lower = trimmed.to_ascii_lowercase();
+        let label_matches: Vec<CountdownRecord> = all
+            .into_iter()
+            .filter(|c| c.label.to_ascii_lowercase().contains(&q_lower))
+            .collect();
+        if label_matches.len() == 1 {
+            return Ok(label_matches[0].clone());
+        }
+        if label_matches.len() > 1 {
+            return Err(format!("ambiguous countdown query '{trimmed}'"));
+        }
+        Err(format!("countdown not found: {trimmed}"))
+    }
+
+    pub fn delete_countdown(
+        &self,
+        id_or_query: &str,
+        now_ms: i64,
+    ) -> Result<CountdownRecord, String> {
+        let rec = self.resolve_countdown(id_or_query)?;
+        self.conn
+            .execute(
+                "UPDATE countdowns SET deleted_at_ms = ?1, updated_at_ms = ?1 WHERE id = ?2",
+                params![now_ms, rec.id],
+            )
+            .map_err(|e| format!("db error soft-deleting countdown: {e}"))?;
+        Ok(rec)
+    }
+
+    pub fn hide_calendar_countdown(&self, event_key: &str, now_ms: i64) -> Result<(), String> {
+        let key = event_key.trim();
+        if key.is_empty() {
+            return Err("calendar event key cannot be empty".to_string());
+        }
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO hidden_calendar_countdowns (event_key, hidden_at_ms)
+                 VALUES (?1, ?2)",
+                params![key, now_ms],
+            )
+            .map_err(|e| format!("db error hiding calendar countdown: {e}"))?;
+        Ok(())
+    }
+
+    pub fn unhide_all_calendar_countdowns(&self) -> Result<usize, String> {
+        let n = self
+            .conn
+            .execute("DELETE FROM hidden_calendar_countdowns", [])
+            .map_err(|e| format!("db error unhiding calendar countdowns: {e}"))?;
+        Ok(n)
+    }
+
+    pub fn list_hidden_calendar_countdowns(&self) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT event_key FROM hidden_calendar_countdowns ORDER BY event_key ASC")
+            .map_err(|e| format!("db error preparing hidden calendar list: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("db error querying hidden calendar list: {e}"))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("db error reading hidden calendar key: {e}"))?);
+        }
+        Ok(out)
     }
 }
 

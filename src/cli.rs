@@ -8,7 +8,7 @@ use crate::parser::{
     format_duration_human, parse_duration_str, parse_input, parse_signed_duration_str,
 };
 use crate::paths::{now_epoch_ms, AppPaths};
-use crate::protocol::{PomodoroSnapshot, SnapshotPayload, TimerSnapshot};
+use crate::protocol::{CountdownSnapshot, PomodoroSnapshot, SnapshotPayload, TimerSnapshot};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -33,6 +33,8 @@ COMMANDS:
   timer adjust <id> <+1m|-1m|+5m> [--json]
   timer snooze <id> [5m] [--json]
   timer list [--json]
+  countdown add <date [time]> <label> [--json]
+  countdown list|delete|hide|unhide-all [...] [--json]
   pomo start [--profile <name>] [--task <id>] [--json]
   pomo pause|resume|skip|stop [--json]
   pomo profile [name] [--json]                List profiles or switch active profile
@@ -107,6 +109,7 @@ pub fn run(raw_args: &[String]) -> Result<(), String> {
         "parse" => cmd_parse(&rest[1..]),
         "quick" => cmd_quick(&paths, &rest[1..]),
         "timer" => cmd_timer(&paths, &rest[1..]),
+        "countdown" | "cd" => cmd_countdown(&paths, &rest[1..]),
         "pomo" | "pomodoro" => cmd_pomo(&paths, &rest[1..]),
         "task" | "todo" => cmd_task(&paths, &rest[1..]),
         "list" => cmd_list(&paths, &rest[1..]),
@@ -1085,7 +1088,172 @@ fn cmd_status(paths: &AppPaths, args: &[String]) -> Result<(), String> {
     if !snap.timers.is_empty() {
         print_timer_table(&snap.timers);
     }
+    if !snap.countdowns.is_empty() {
+        println!("countdowns ({}):", snap.countdowns.len());
+        print_countdown_table(&snap.countdowns, snap.server_time_ms);
+    }
     Ok(())
+}
+
+fn cmd_countdown(paths: &AppPaths, args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(
+            "usage: tether countdown <add|list|delete|hide|unhide-all> [args]".to_string(),
+        );
+    }
+    match args[0].as_str() {
+        "add" => {
+            let mut json_mode = false;
+            let mut parts = Vec::new();
+            for a in &args[1..] {
+                if a == "--json" {
+                    json_mode = true;
+                } else {
+                    parts.push(a.as_str());
+                }
+            }
+            if parts.is_empty() {
+                return Err("usage: tether countdown add <date [time]> <label>".to_string());
+            }
+            let text = format!("/cd {}", parts.join(" "));
+            let mut fields = Map::new();
+            fields.insert("text".to_string(), Value::String(text));
+            let data = client::send_request(&paths.socket_path, "quick", fields)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                let preview = data
+                    .get("preview")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Added countdown");
+                println!("{preview}");
+            }
+            Ok(())
+        }
+        "list" | "ls" => {
+            let json_mode = args[1..].iter().any(|a| a == "--json");
+            let data = client::send_request(&paths.socket_path, "countdown.list", Map::new())?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                let list: Vec<CountdownSnapshot> = data
+                    .get("countdowns")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let now_ms = data
+                    .get("server_time_ms")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(now_epoch_ms);
+                print_countdown_table(&list, now_ms);
+            }
+            Ok(())
+        }
+        "delete" | "rm" => {
+            let mut json_mode = false;
+            let mut query_parts = Vec::new();
+            for a in &args[1..] {
+                if a == "--json" {
+                    json_mode = true;
+                } else {
+                    query_parts.push(a.as_str());
+                }
+            }
+            let id = query_parts.join(" ");
+            if id.is_empty() {
+                return Err("usage: tether countdown delete <id|label>".to_string());
+            }
+            let mut fields = Map::new();
+            fields.insert("id".to_string(), Value::String(id));
+            let data = client::send_request(&paths.socket_path, "countdown.delete", fields)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                println!("Deleted countdown");
+            }
+            Ok(())
+        }
+        "hide" => {
+            let mut json_mode = false;
+            let mut key_parts = Vec::new();
+            for a in &args[1..] {
+                if a == "--json" {
+                    json_mode = true;
+                } else {
+                    key_parts.push(a.as_str());
+                }
+            }
+            let id = key_parts.join(" ");
+            if id.is_empty() {
+                return Err("usage: tether countdown hide <event_key>".to_string());
+            }
+            let mut fields = Map::new();
+            fields.insert("id".to_string(), Value::String(id));
+            let data = client::send_request(&paths.socket_path, "countdown.hide", fields)?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                println!("Hidden calendar countdown");
+            }
+            Ok(())
+        }
+        "unhide-all" | "unhide" => {
+            let json_mode = args[1..].iter().any(|a| a == "--json");
+            let data =
+                client::send_request(&paths.socket_path, "countdown.unhide_all", Map::new())?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&data).unwrap_or_default());
+            } else {
+                let n = data.get("restored").and_then(Value::as_u64).unwrap_or(0);
+                println!("Restored {n} hidden calendar countdown(s)");
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown countdown subcommand '{other}'")),
+    }
+}
+
+fn format_countdown_remaining(c: &CountdownSnapshot, now_ms: i64) -> String {
+    let diff_ms = c.target_at_ms - now_ms;
+    if diff_ms <= 0 {
+        return if c.has_time {
+            "Now".to_string()
+        } else {
+            "Today".to_string()
+        };
+    }
+    let total_mins = diff_ms / 60_000;
+    if total_mins == 0 {
+        return "<1m".to_string();
+    }
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins % (24 * 60)) / 60;
+    let mins = total_mins % 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+fn print_countdown_table(countdowns: &[CountdownSnapshot], now_ms: i64) {
+    if countdowns.is_empty() {
+        println!("No upcoming countdowns.");
+        return;
+    }
+    for c in countdowns {
+        let src = match c.source {
+            crate::protocol::CountdownSource::Calendar => "cal",
+            crate::protocol::CountdownSource::Custom => "custom",
+        };
+        let rem = format_countdown_remaining(c, now_ms);
+        println!(
+            "[{:6}] {:14} {:18} {}",
+            src, rem, c.date_label, c.label
+        );
+    }
 }
 
 fn short_id(id: &str) -> &str {

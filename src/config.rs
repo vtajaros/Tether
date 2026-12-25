@@ -78,6 +78,9 @@ pub struct CalendarConfig {
     pub paths: Vec<String>,
     pub lead_minutes: u32,
     pub lookahead_days: u32,
+    pub events_json_path: String,
+    pub include_holidays: bool,
+    pub max_events: usize,
 }
 
 impl Default for CalendarConfig {
@@ -87,6 +90,9 @@ impl Default for CalendarConfig {
             paths: Vec::new(),
             lead_minutes: 10,
             lookahead_days: 7,
+            events_json_path: "~/.config/quickshell/data/calendar-events.json".to_string(),
+            include_holidays: false,
+            max_events: 10,
         }
     }
 }
@@ -144,6 +150,10 @@ enabled = false
 paths = []
 lead_minutes = 10
 lookahead_days = 7
+# Quickshell calendar-events.json for silent date countdowns (empty string disables)
+events_json_path = "~/.config/quickshell/data/calendar-events.json"
+include_holidays = false
+max_events = 10
 "#;
 
 impl Config {

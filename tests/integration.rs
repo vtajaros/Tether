@@ -668,3 +668,96 @@ fn website_blocker_reconciles_with_focus_mode_pomodoro_and_shutdown() {
         "daemon shutdown must clear /etc/hosts focus block"
     );
 }
+
+#[test]
+fn silent_countdowns_calendar_and_custom_lifecycle() {
+    let env = TestEnv::new("silent-countdowns");
+    let cal_path = env.dir.join("calendar-events.json");
+    let cal_json = r#"{
+        "2020-01-01": ["Past Event"],
+        "2099-05-10": ["[Holiday] Future Holiday", "Future Exam"],
+        "2099-06-20": ["Summer Trip"]
+    }"#;
+    fs::write(&cal_path, cal_json).unwrap();
+
+    // Point daemon config to our temp calendar-events.json with include_holidays = false
+    let cfg_toml = format!(
+        "[calendar]\nevents_json_path = \"{}\"\ninclude_holidays = false\nmax_events = 10\n",
+        cal_path.display()
+    );
+    fs::write(&env.config_path, cfg_toml).unwrap();
+
+    let _daemon = env.spawn_daemon();
+
+    // 1. Initial status should include only non-holiday upcoming calendar events
+    let st_out = env.run_cli(&["status", "--json"]);
+    assert!(st_out.status.success());
+    let st: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    let cds = st["countdowns"].as_array().expect("countdowns array");
+    assert_eq!(cds.len(), 2);
+    assert_eq!(cds[0]["label"].as_str(), Some("Future Exam"));
+    assert_eq!(cds[0]["source"].as_str(), Some("calendar"));
+    assert_eq!(cds[1]["label"].as_str(), Some("Summer Trip"));
+    let exam_key = cds[0]["id"].as_str().unwrap().to_string();
+
+    // 2. Add custom silent countdown via `/cd` in quick command (earlier than 2099-05-10)
+    let add_out = env.run_cli(&["quick", "/cd 2099-02-01 14:30 Launch Day", "--json"]);
+    assert!(
+        add_out.status.success(),
+        "quick /cd failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    let added: Value = serde_json::from_slice(&add_out.stdout).unwrap();
+    assert_eq!(added["countdown"]["label"].as_str(), Some("Launch Day"));
+    assert_eq!(added["countdown"]["has_time"].as_bool(), Some(true));
+    assert_eq!(added["countdown"]["source"].as_str(), Some("custom"));
+
+    // 3. List should merge chronologically: Launch Day (Feb) < Future Exam (May) < Summer Trip (Jun)
+    let list_out = env.run_cli(&["countdown", "list", "--json"]);
+    assert!(list_out.status.success());
+    let list_val: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let list = list_val["countdowns"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["label"].as_str(), Some("Launch Day"));
+    assert_eq!(list[1]["label"].as_str(), Some("Future Exam"));
+    assert_eq!(list[2]["label"].as_str(), Some("Summer Trip"));
+
+    // 4. Hide calendar event locally -> excluded from list, hidden count becomes 1
+    let hide_out = env.run_cli(&["countdown", "hide", &exam_key, "--json"]);
+    assert!(hide_out.status.success());
+    let list_after_hide: Value =
+        serde_json::from_slice(&env.run_cli(&["countdown", "list", "--json"]).stdout).unwrap();
+    assert_eq!(list_after_hide["countdowns"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        list_after_hide["hidden_calendar_countdowns"].as_u64(),
+        Some(1)
+    );
+
+    // 5. Unhide all restores it
+    let unhide_out = env.run_cli(&["countdown", "unhide-all", "--json"]);
+    assert!(unhide_out.status.success());
+    let list_after_unhide: Value =
+        serde_json::from_slice(&env.run_cli(&["countdown", "list", "--json"]).stdout).unwrap();
+    assert_eq!(list_after_unhide["countdowns"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        list_after_unhide["hidden_calendar_countdowns"].as_u64(),
+        Some(0)
+    );
+
+    // 6. Remove custom countdown via `/rm Launch`
+    let rm_out = env.run_cli(&["quick", "/rm Launch", "--json"]);
+    assert!(rm_out.status.success());
+    let list_after_rm: Value =
+        serde_json::from_slice(&env.run_cli(&["countdown", "list", "--json"]).stdout).unwrap();
+    assert_eq!(list_after_rm["countdowns"].as_array().unwrap().len(), 2);
+
+    // 7. Verify adding a today custom countdown never fires an alarm (timers stays empty)
+    let today_out = env.run_cli(&["quick", "/cd today Silent Today Event", "--json"]);
+    assert!(today_out.status.success());
+    let st2: Value =
+        serde_json::from_slice(&env.run_cli(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(st2["timers"].as_array().unwrap().len(), 0);
+    let cds2 = st2["countdowns"].as_array().unwrap();
+    assert_eq!(cds2[0]["label"].as_str(), Some("Silent Today Event"));
+    assert_eq!(cds2[0]["is_today"].as_bool(), Some(true));
+}

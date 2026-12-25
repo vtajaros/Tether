@@ -1,9 +1,11 @@
 use serde_json::json;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -19,13 +21,14 @@ use crate::db::{
     PomodoroStateRecord, PomodoroStatus, TaskPatch, TimerKind, TimerState,
 };
 use crate::parser::{
-    format_duration_human, parse_input, LocalDateTime, ManageAction, ParsedIntent, SystemLocalTz,
-    TimeZone,
+    format_duration_human, month_short, parse_input, LocalDateTime, ManageAction, ParsedIntent,
+    SystemLocalTz, TimeZone,
 };
 use crate::paths::{now_epoch_ms, AppPaths};
 use crate::protocol::{
-    parse_client_request, ClientOp, PomodoroSnapshot, RecurrenceSnapshot, ServerMessage,
-    SnapshotPayload, TimerSnapshot, UiConfigSnapshot, PROTOCOL_VERSION,
+    parse_client_request, ClientOp, CountdownSnapshot, CountdownSource, PomodoroSnapshot,
+    RecurrenceSnapshot, ServerMessage, SnapshotPayload, TimerSnapshot, UiConfigSnapshot,
+    PROTOCOL_VERSION,
 };
 
 const MAX_READ_LINE_BYTES: usize = 64 * 1024;
@@ -148,10 +151,61 @@ struct DaemonState {
     epfd: OwnedFd,
     timerfd: OwnedFd,
     alarm_timerfd: OwnedFd,
+    midnight_timerfd: OwnedFd,
+    calendar_inotify_fd: Option<OwnedFd>,
+    calendar_events_path: Option<PathBuf>,
     alarm_until_ms: Option<i64>,
     active_audio_pids: Vec<libc::pid_t>,
     clients: HashMap<RawFd, ClientConn>,
     pending_alerts: Vec<PendingAlert>,
+}
+
+fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if home.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+        return Some(PathBuf::from(format!("{home}/{rest}")));
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn local_day_bounds_ms(epoch_ms: i64) -> (i64, i64) {
+    let tz = SystemLocalTz;
+    let dt = tz.from_epoch_ms(epoch_ms);
+    let midnight = LocalDateTime {
+        year: dt.year,
+        month: dt.month,
+        day: dt.day,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
+    let start = tz.to_epoch_ms(midnight).unwrap_or(epoch_ms - 86_400_000);
+    let end = tz
+        .next_day_at(midnight, 0, 0, 0)
+        .map(|(_, ms)| ms)
+        .unwrap_or(start + 86_400_000);
+    (start, end)
+}
+
+fn format_countdown_date_label(target_at_ms: i64, has_time: bool, now_year: i32) -> String {
+    let dt = SystemLocalTz.from_epoch_ms(target_at_ms);
+    let date_part = if dt.year != now_year {
+        format!("{} {}, {}", month_short(dt.month), dt.day, dt.year)
+    } else {
+        format!("{} {}", month_short(dt.month), dt.day)
+    };
+    if has_time {
+        format!("{date_part} · {:02}:{:02}", dt.hour, dt.minute)
+    } else {
+        date_part
+    }
 }
 
 fn local_day_start_ms(now_ms: i64) -> i64 {
@@ -254,6 +308,167 @@ impl DaemonState {
         })
     }
 
+    fn build_countdowns_snapshot(
+        &self,
+        now_ms: i64,
+    ) -> Result<(Vec<CountdownSnapshot>, usize), String> {
+        let tz = SystemLocalTz;
+        let now_dt = tz.from_epoch_ms(now_ms);
+        let (today_start_ms, _) = local_day_bounds_ms(now_ms);
+
+        let hidden_keys: HashSet<String> = self
+            .db
+            .list_hidden_calendar_countdowns()?
+            .into_iter()
+            .collect();
+
+        let mut calendar_items: Vec<CountdownSnapshot> = Vec::new();
+        let mut hidden_count: usize = 0;
+
+        if let Some(ref cal_path) = self.calendar_events_path {
+            if let Ok(events) = crate::calendar::load_quickshell_calendar_events(
+                cal_path,
+                self.config.calendar.include_holidays,
+                &tz,
+            ) {
+                for ev in events {
+                    if now_ms >= ev.day_end_ms {
+                        continue;
+                    }
+                    if hidden_keys.contains(&ev.event_key) {
+                        hidden_count += 1;
+                        continue;
+                    }
+                    let (ev_day_start, _) = local_day_bounds_ms(ev.target_at_ms);
+                    calendar_items.push(CountdownSnapshot {
+                        id: ev.event_key,
+                        source: CountdownSource::Calendar,
+                        label: ev.title,
+                        target_at_ms: ev.target_at_ms,
+                        has_time: false,
+                        date_label: format_countdown_date_label(ev.target_at_ms, false, now_dt.year),
+                        is_today: ev_day_start == today_start_ms,
+                    });
+                }
+            }
+        }
+
+        calendar_items.sort_by(|a, b| {
+            a.target_at_ms
+                .cmp(&b.target_at_ms)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+        let max_events = self.config.calendar.max_events;
+        if max_events > 0 && calendar_items.len() > max_events {
+            calendar_items.truncate(max_events);
+        }
+
+        let mut combined = calendar_items;
+        for rec in self.db.list_countdowns()? {
+            let (rec_day_start, rec_day_end) = local_day_bounds_ms(rec.target_at_ms);
+            if now_ms >= rec_day_end {
+                continue;
+            }
+            combined.push(CountdownSnapshot {
+                id: rec.id,
+                source: CountdownSource::Custom,
+                label: rec.label,
+                target_at_ms: rec.target_at_ms,
+                has_time: rec.has_time,
+                date_label: format_countdown_date_label(
+                    rec.target_at_ms,
+                    rec.has_time,
+                    now_dt.year,
+                ),
+                is_today: rec_day_start == today_start_ms,
+            });
+        }
+
+        combined.sort_by(|a, b| {
+            a.target_at_ms
+                .cmp(&b.target_at_ms)
+                .then_with(|| a.label.cmp(&b.label))
+        });
+
+        Ok((combined, hidden_count))
+    }
+
+    fn sync_midnight_timerfd(&self, now_ms: i64, has_countdowns: bool) {
+        let its = if has_countdowns {
+            let (_, tomorrow_start_ms) = local_day_bounds_ms(now_ms);
+            // Fire 1 second after local midnight so local_day_bounds_ms cleanly advances
+            let fire_ms = tomorrow_start_ms + 1000;
+            libc::itimerspec {
+                it_interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: fire_ms / 1000,
+                    tv_nsec: (fire_ms % 1000) * 1_000_000,
+                },
+            }
+        } else {
+            libc::itimerspec {
+                it_interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+            }
+        };
+        let flags = if has_countdowns {
+            libc::TFD_TIMER_ABSTIME | libc::TFD_TIMER_CANCEL_ON_SET
+        } else {
+            0
+        };
+        unsafe {
+            libc::timerfd_settime(
+                self.midnight_timerfd.raw(),
+                flags,
+                &its,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    fn drain_fd_u64(fd: RawFd) {
+        let mut val: u64 = 0;
+        loop {
+            let rc = unsafe {
+                libc::read(
+                    fd,
+                    (&mut val as *mut u64).cast::<libc::c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if rc <= 0 {
+                break;
+            }
+        }
+    }
+
+    fn drain_inotify(&self) {
+        if let Some(ref ifd) = self.calendar_inotify_fd {
+            let mut buf = [0u8; 4096];
+            loop {
+                let rc = unsafe {
+                    libc::read(
+                        ifd.raw(),
+                        buf.as_mut_ptr().cast::<libc::c_void>(),
+                        buf.len(),
+                    )
+                };
+                if rc <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+
     fn build_snapshot(&self, now_ms: i64) -> Result<SnapshotPayload, String> {
         let records = self.db.list_active_timers()?;
         let timers: Vec<TimerSnapshot> = records
@@ -265,6 +480,8 @@ impl DaemonState {
             .iter()
             .map(RecurrenceSnapshot::from_record)
             .collect();
+        let (countdowns, hidden_calendar_countdowns) = self.build_countdowns_snapshot(now_ms)?;
+        self.sync_midnight_timerfd(now_ms, !countdowns.is_empty());
         let (pomo_state, pomo_profile) = self.db.get_pomodoro_state()?;
         let pomodoro = self.build_pomo_snapshot(&pomo_state, &pomo_profile, now_ms)?;
         let pomodoro_profiles = self.db.list_pomodoro_profiles()?;
@@ -281,6 +498,8 @@ impl DaemonState {
             blocker,
             timers,
             recurrences,
+            countdowns,
+            hidden_calendar_countdowns,
             pomodoro,
             pomodoro_profiles,
             todo_lists,
@@ -1146,6 +1365,40 @@ impl DaemonState {
                             Err(e) => ServerMessage::err(req_id, e),
                         }
                     }
+                    ParsedIntent::Countdown {
+                        target_at_ms,
+                        has_time,
+                        label,
+                    } => match self.db.add_countdown(label, *target_at_ms, *has_time, now_ms) {
+                        Ok(rec) => {
+                            state_changed = true;
+                            let now_dt = SystemLocalTz.from_epoch_ms(now_ms);
+                            let (today_start_ms, _) = local_day_bounds_ms(now_ms);
+                            let (rec_day_start, _) = local_day_bounds_ms(rec.target_at_ms);
+                            let snap = CountdownSnapshot {
+                                id: rec.id,
+                                source: CountdownSource::Custom,
+                                label: rec.label,
+                                target_at_ms: rec.target_at_ms,
+                                has_time: rec.has_time,
+                                date_label: format_countdown_date_label(
+                                    rec.target_at_ms,
+                                    rec.has_time,
+                                    now_dt.year,
+                                ),
+                                is_today: rec_day_start == today_start_ms,
+                            };
+                            ServerMessage::ok(
+                                req_id,
+                                json!({
+                                    "countdown": snap,
+                                    "intent": parsed.intent,
+                                    "preview": parsed.preview,
+                                }),
+                            )
+                        }
+                        Err(e) => ServerMessage::err(req_id, e),
+                    },
                     ParsedIntent::ManageReminders { action, query } => match action {
                         ManageAction::List => {
                             let recs = self.db.list_recurrences(true).unwrap_or_default();
@@ -1204,8 +1457,18 @@ impl DaemonState {
                                         "preview": format!("Removed timer '{q}'"),
                                     }),
                                 )
+                            } else if let Ok(cd) = self.db.delete_countdown(q, now_ms) {
+                                state_changed = true;
+                                ServerMessage::ok(
+                                    req_id,
+                                    json!({
+                                        "deleted_countdown_id": cd.id,
+                                        "intent": parsed.intent,
+                                        "preview": format!("Removed countdown '{}'", cd.label),
+                                    }),
+                                )
                             } else {
-                                ServerMessage::err(req_id, format!("no reminder or recurrence matching '{q}'"))
+                                ServerMessage::err(req_id, format!("no reminder, recurrence, or countdown matching '{q}'"))
                             }
                         }
                         ManageAction::Pause => {
@@ -1838,6 +2101,68 @@ impl DaemonState {
                     Err(e) => ServerMessage::err(req_id, e),
                 }
             }
+            // ---- Silent Countdowns ----
+            ClientOp::CountdownAdd {
+                label,
+                target_at_ms,
+                has_time,
+            } => match self.db.add_countdown(&label, target_at_ms, has_time, now_ms) {
+                Ok(rec) => {
+                    state_changed = true;
+                    let now_dt = SystemLocalTz.from_epoch_ms(now_ms);
+                    let (today_start_ms, _) = local_day_bounds_ms(now_ms);
+                    let (rec_day_start, _) = local_day_bounds_ms(rec.target_at_ms);
+                    let snap = CountdownSnapshot {
+                        id: rec.id,
+                        source: CountdownSource::Custom,
+                        label: rec.label,
+                        target_at_ms: rec.target_at_ms,
+                        has_time: rec.has_time,
+                        date_label: format_countdown_date_label(
+                            rec.target_at_ms,
+                            rec.has_time,
+                            now_dt.year,
+                        ),
+                        is_today: rec_day_start == today_start_ms,
+                    };
+                    ServerMessage::ok(req_id, json!({ "countdown": snap }))
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::CountdownDelete { id } => match self.db.delete_countdown(&id, now_ms) {
+                Ok(rec) => {
+                    state_changed = true;
+                    ServerMessage::ok(req_id, json!({ "deleted": true, "id": rec.id }))
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::CountdownHide { id } => {
+                match self.db.hide_calendar_countdown(&id, now_ms) {
+                    Ok(()) => {
+                        state_changed = true;
+                        ServerMessage::ok(req_id, json!({ "hidden": true, "id": id }))
+                    }
+                    Err(e) => ServerMessage::err(req_id, e),
+                }
+            }
+            ClientOp::CountdownUnhideAll => match self.db.unhide_all_calendar_countdowns() {
+                Ok(restored) => {
+                    state_changed = true;
+                    ServerMessage::ok(req_id, json!({ "restored": restored }))
+                }
+                Err(e) => ServerMessage::err(req_id, e),
+            },
+            ClientOp::CountdownList => match self.build_countdowns_snapshot(now_ms) {
+                Ok((countdowns, hidden_calendar_countdowns)) => ServerMessage::ok(
+                    req_id,
+                    json!({
+                        "server_time_ms": now_ms,
+                        "countdowns": countdowns,
+                        "hidden_calendar_countdowns": hidden_calendar_countdowns,
+                    }),
+                ),
+                Err(e) => ServerMessage::err(req_id, e),
+            },
         };
 
         if state_changed {
@@ -2010,16 +2335,58 @@ pub fn run_daemon(paths: &AppPaths) -> Result<(), String> {
         OwnedFd(fd)
     };
 
+    let midnight_timerfd = {
+        let fd = unsafe {
+            libc::timerfd_create(
+                libc::CLOCK_REALTIME,
+                libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "timerfd_create(midnight) failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        OwnedFd(fd)
+    };
+
+    let calendar_events_path = expand_tilde_path(&config.calendar.events_json_path);
+    let calendar_inotify_fd = calendar_events_path.as_ref().and_then(|p| {
+        let watch_dir = p.parent()?;
+        if !watch_dir.exists() {
+            return None;
+        }
+        let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if ifd < 0 {
+            return None;
+        }
+        let c_path = CString::new(watch_dir.as_os_str().as_bytes()).ok()?;
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE;
+        let wd = unsafe { libc::inotify_add_watch(ifd, c_path.as_ptr(), mask) };
+        if wd < 0 {
+            unsafe { libc::close(ifd) };
+            return None;
+        }
+        Some(OwnedFd(ifd))
+    });
+
     let sigfd = setup_signalfd()?;
 
     let listener_fd = listener.as_raw_fd();
     let timer_raw = timerfd.raw();
     let alarm_raw = alarm_timerfd.raw();
+    let midnight_raw = midnight_timerfd.raw();
+    let inotify_raw = calendar_inotify_fd.as_ref().map(|f| f.raw());
     let sig_raw = sigfd.raw();
 
     epoll_add(epfd.raw(), listener_fd, libc::EPOLLIN as u32)?;
     epoll_add(epfd.raw(), timer_raw, libc::EPOLLIN as u32)?;
     epoll_add(epfd.raw(), alarm_raw, libc::EPOLLIN as u32)?;
+    epoll_add(epfd.raw(), midnight_raw, libc::EPOLLIN as u32)?;
+    if let Some(ifd) = inotify_raw {
+        let _ = epoll_add(epfd.raw(), ifd, libc::EPOLLIN as u32);
+    }
     epoll_add(epfd.raw(), sig_raw, libc::EPOLLIN as u32)?;
 
     let mut state = DaemonState {
@@ -2032,6 +2399,9 @@ pub fn run_daemon(paths: &AppPaths) -> Result<(), String> {
         epfd,
         timerfd,
         alarm_timerfd,
+        midnight_timerfd,
+        calendar_inotify_fd,
+        calendar_events_path,
         alarm_until_ms: None,
         active_audio_pids: Vec::new(),
         clients: HashMap::new(),
@@ -2041,6 +2411,12 @@ pub fn run_daemon(paths: &AppPaths) -> Result<(), String> {
     // Startup recovery: transition any overdue timers or Pomodoro phase, reconcile /etc/hosts blocker, and arm timerfd.
     state.process_due_work()?;
     state.reconcile_blocker();
+    {
+        let now_ms = now_epoch_ms();
+        if let Ok((cds, _)) = state.build_countdowns_snapshot(now_ms) {
+            state.sync_midnight_timerfd(now_ms, !cds.is_empty());
+        }
+    }
 
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 32];
 
@@ -2094,6 +2470,12 @@ pub fn run_daemon(paths: &AppPaths) -> Result<(), String> {
                 }
             } else if fd == alarm_raw {
                 state.handle_alarm_tick();
+            } else if fd == midnight_raw {
+                DaemonState::drain_fd_u64(midnight_raw);
+                let _ = state.broadcast_snapshot();
+            } else if Some(fd) == inotify_raw {
+                state.drain_inotify();
+                let _ = state.broadcast_snapshot();
             } else if fd == timer_raw {
                 state.drain_timerfd();
                 if let Err(e) = state.process_due_work() {

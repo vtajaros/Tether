@@ -1,7 +1,114 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::parser::{days_from_civil, LocalDateTime, TimeZone};
+use crate::parser::{days_from_civil, days_in_month, LocalDateTime, TimeZone};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickshellCalendarEvent {
+    pub event_key: String,
+    pub date_key: String,
+    pub title: String,
+    pub target_at_ms: i64,
+    pub day_end_ms: i64,
+}
+
+/// Load silent countdown events from Quickshell's `calendar-events.json`.
+/// Format: `{ "YYYY-MM-DD": ["Event title", ...], ... }`.
+/// Returns an empty list if the file does not exist.
+pub fn load_quickshell_calendar_events(
+    path: &Path,
+    include_holidays: bool,
+    tz: &impl TimeZone,
+) -> Result<Vec<QuickshellCalendarEvent>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    parse_quickshell_calendar_json(&raw, include_holidays, tz)
+}
+
+pub fn parse_quickshell_calendar_json(
+    raw: &str,
+    include_holidays: bool,
+    tz: &impl TimeZone,
+) -> Result<Vec<QuickshellCalendarEvent>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let map: BTreeMap<String, Vec<String>> = serde_json::from_str(trimmed)
+        .map_err(|e| format!("failed to parse calendar events JSON: {e}"))?;
+
+    let mut out = Vec::new();
+    for (date_key, titles) in map {
+        let Some((year, month, day)) = parse_iso_date_key(&date_key) else {
+            continue;
+        };
+        let midnight = LocalDateTime {
+            year,
+            month,
+            day,
+            hour: 0,
+            minute: 0,
+            second: 0,
+        };
+        let Ok(target_at_ms) = tz.to_epoch_ms(midnight) else {
+            continue;
+        };
+        let Ok((_, day_end_ms)) = tz.next_day_at(midnight, 0, 0, 0) else {
+            continue;
+        };
+        let norm_date = format!("{year:04}-{month:02}-{day:02}");
+        for raw_title in titles {
+            let title = raw_title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            if !include_holidays && is_holiday_title(title) {
+                continue;
+            }
+            out.push(QuickshellCalendarEvent {
+                event_key: format!("cal:{norm_date}:{title}"),
+                date_key: norm_date.clone(),
+                title: title.to_string(),
+                target_at_ms,
+                day_end_ms,
+            });
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.target_at_ms
+            .cmp(&b.target_at_ms)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    Ok(out)
+}
+
+fn is_holiday_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.starts_with("[holiday]")
+}
+
+fn parse_iso_date_key(key: &str) -> Option<(i32, u32, u32)> {
+    let parts: Vec<&str> = key.trim().split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let year: i32 = parts[0].parse().ok()?;
+    let month: u32 = parts[1].parse().ok()?;
+    let day: u32 = parts[2].parse().ok()?;
+    if !(1970..=2999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+    {
+        return None;
+    }
+    Some((year, month, day))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalendarEvent {
@@ -230,5 +337,31 @@ mod tests {
         assert!(events[1].all_day);
         let dt1 = tz.from_epoch_ms(events[1].start_at_ms);
         assert_eq!((dt1.year, dt1.month, dt1.day, dt1.hour), (2026, 12, 25, 9));
+    }
+
+    #[test]
+    fn parse_quickshell_calendar_filters_holidays_and_targets_midnight() {
+        let tz = FixedOffsetTz { offset_secs: 8 * 3600 };
+        let raw = r#"{
+            "2026-12-24": ["[Holiday] Christmas Eve"],
+            "2027-01-13": ["Strat Python Exam", "  "],
+            "2026-12-31": ["[Holiday] Last Day of the Year", "NYE Dinner"],
+            "invalid-key": ["Ignored"]
+        }"#;
+
+        let personal = parse_quickshell_calendar_json(raw, false, &tz).expect("parse personal");
+        assert_eq!(personal.len(), 2);
+        assert_eq!(personal[0].title, "NYE Dinner");
+        assert_eq!(personal[0].date_key, "2026-12-31");
+        assert_eq!(personal[0].event_key, "cal:2026-12-31:NYE Dinner");
+        let dt0 = tz.from_epoch_ms(personal[0].target_at_ms);
+        assert_eq!((dt0.year, dt0.month, dt0.day, dt0.hour, dt0.minute), (2026, 12, 31, 0, 0));
+        assert_eq!(personal[0].day_end_ms - personal[0].target_at_ms, 86_400_000);
+
+        assert_eq!(personal[1].title, "Strat Python Exam");
+        assert_eq!(personal[1].date_key, "2027-01-13");
+
+        let with_holidays = parse_quickshell_calendar_json(raw, true, &tz).expect("parse all");
+        assert_eq!(with_holidays.len(), 4);
     }
 }
